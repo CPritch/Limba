@@ -679,6 +679,34 @@ class LimbaTriton:
         self.red = torch.zeros(_RED_SIZE, dtype=torch.float32, device=device)
         self.reset_all()
 
+    @classmethod
+    def from_edges(
+        cls,
+        num_vertices: int,
+        edges,
+        pinned_mask=None,
+        config: LimbaConfig | None = None,
+        device: str | torch.device = "cuda",
+    ) -> "LimbaTriton":
+        """Build a LimbaTriton optimizer directly from an undirected (E, 2) edge list."""
+        n = int(num_vertices)
+        e_t = torch.as_tensor(edges, dtype=torch.int64, device="cpu").reshape(-1, 2)
+        adj: list[list[int]] = [[] for _ in range(n)]
+        for u, v in e_t.tolist():
+            if 0 <= u < n and 0 <= v < n and u != v:
+                adj[u].append(v)
+                adj[v].append(u)
+        row_ptr = [0]
+        neighbors: list[int] = []
+        for i in range(n):
+            nb = sorted(set(adj[i]))
+            neighbors.extend(nb)
+            row_ptr.append(len(neighbors))
+        rp_t = torch.tensor(row_ptr, dtype=torch.int32, device=device)
+        nb_t = torch.tensor(neighbors, dtype=torch.int32, device=device)
+        pin_t = None if pinned_mask is None else torch.as_tensor(pinned_mask, dtype=torch.uint8, device=device)
+        return cls(n, rp_t, nb_t, pinned=pin_t, config=config)
+
     def reset_all(self):
         self.h.fill_(1.0)
         self.last_g.zero_()

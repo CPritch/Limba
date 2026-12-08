@@ -381,19 +381,24 @@ void bench_throughput(int nx, int ny, int iters) {
         for (int i = 0; i < 3 * n; ++i) g[i] *= 0.95f;
     }
 
-    auto t0 = std::chrono::steady_clock::now();
-    for (int step = 0; step < 20; ++step) {
-        opt.begin_step();
-        for (int it = 0; it < iters; ++it) {
-            opt.iterate(g.data(), nullptr, d.data());
+    std::vector<double> us_samples;
+    for (int trial = 0; trial < 5; ++trial) {
+        auto t0 = std::chrono::steady_clock::now();
+        for (int step = 0; step < 20; ++step) {
+            opt.begin_step();
+            for (int it = 0; it < iters; ++it) {
+                opt.iterate(g.data(), nullptr, d.data());
+            }
         }
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms_total = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        us_samples.push_back((ms_total * 1000.0) / (20.0 * iters));
     }
-    auto t1 = std::chrono::steady_clock::now();
-    const double ms_total = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    const double us_per_iter = (ms_total * 1000.0) / (20.0 * iters);
-    const double ms_per_frame = ms_total / 20.0;
+    std::sort(us_samples.begin(), us_samples.end());
+    const double us_per_iter = us_samples[us_samples.size() / 2];
+    const double ms_per_frame = (us_per_iter * iters) / 1000.0;
     std::printf(
-        "  CPU SIMD/OpenMP (%5d verts, %2d iters/frame): %6.1f us/iter | %5.2f ms/frame (optimizer only)\n",
+        "  CPU SIMD/OpenMP (%5d verts, %2d iters/frame): %6.1f us/iter | %5.2f ms/frame (median of 5)\n",
         n, iters, us_per_iter, ms_per_frame
     );
 }
