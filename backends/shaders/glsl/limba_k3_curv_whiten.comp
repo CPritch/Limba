@@ -1,0 +1,118 @@
+#version 450
+/*
+ * Limba — GLSL 450 Compute Shader: Kernel 3 (Log-EMA Curvature, Ring Store, q & Whitening)
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ * Copyright (c) 2026 Charles Pritchard (CPritch)
+ *
+ * Dispatch: (ceil(num_vertices / 128), 1, 1)
+ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform LimbaParams {
+    uint  num_vertices;
+    uint  memory_m;
+    float neumann_w;
+    float c_strain;
+    float eta_up;
+    float eta_down;
+    float spike_snap;
+    float lm_damp;
+    float cos_min;
+    float kink_thresh;
+    float max_step;
+    float initial_scale;
+} params;
+
+layout(std430, set = 0, binding = 5) readonly buffer VertMetaBuf { vec4  vert_meta[]; };
+layout(std430, set = 0, binding = 6) buffer          StateBuf    { float st_mem[]; };
+
+void main() {
+    if (st_mem[8] > 0.5) return;
+    uint i = gl_GlobalInvocationID.x;
+    uint n = params.num_vertices;
+    if (i >= n) return;
+
+    vec4 meta = vert_meta[i];
+    bool free_v = (meta.z > 0.5);
+
+    uint off_h      = 96u;
+    uint off_ish    = 96u + n;
+    uint off_den2   = 96u + 2u * n;
+    uint off_y2     = 96u + 3u * n;
+    uint off_gmask  = 96u + 4u * n;
+    uint off_umask  = 96u + 7u * n;
+    uint off_ycur   = 96u + 10u * n;
+    uint off_wq     = 96u + 16u * n;
+    uint off_qself  = 96u + 19u * n;
+    uint off_wyl    = 96u + 22u * n;
+    uint off_ylself = 96u + 25u * n;
+    uint off_sbuf   = 96u + 31u * n;
+    uint off_ybuf   = 96u + 49u * n;
+
+    float hi = st_mem[off_h + i];
+    if (st_mem[13] > 0.5) {
+        float d2  = st_mem[off_den2 + i];
+        float yv2 = st_mem[off_y2   + i];
+        bool  ok  = (d2 > st_mem[6]) && (yv2 > 1e-28);
+        float h_obs = clamp(sqrt(yv2 / max(d2, 1e-30)), 1e-4, 1e10);
+        if (st_mem[1] < 0.5) {
+            hi = ok ? h_obs : st_mem[7];
+        } else if (ok) {
+            float eta = (h_obs > hi) ? params.eta_up : params.eta_down;
+            float h_new = exp((1.0 - eta) * log(max(hi, 1e-10)) + eta * log(max(h_obs, 1e-10)));
+            if (params.spike_snap > 0.0 && h_obs > params.spike_snap * h_new) h_new = h_obs;
+            hi = h_new;
+        }
+        st_mem[off_h + i] = hi;
+    }
+
+    float ish = free_v ? inversesqrt(max(hi, 1e-8)) : 0.0;
+    st_mem[off_ish + i] = ish;
+
+    uint stride = 3u * n;
+    int write_slot = int(st_mem[5]);
+    if (write_slot >= 0) {
+        uint so = off_sbuf + uint(write_slot) * stride + 3u * i;
+        uint yo = off_ybuf + uint(write_slot) * stride + 3u * i;
+        st_mem[so]      = st_mem[off_umask + 3u * i];
+        st_mem[so + 1u] = st_mem[off_umask + 3u * i + 1u];
+        st_mem[so + 2u] = st_mem[off_umask + 3u * i + 2u];
+        st_mem[yo]      = st_mem[off_ycur  + 3u * i];
+        st_mem[yo + 1u] = st_mem[off_ycur  + 3u * i + 1u];
+        st_mem[yo + 2u] = st_mem[off_ycur  + 3u * i + 2u];
+    }
+
+    vec3 q = vec3(st_mem[off_gmask + 3u * i], st_mem[off_gmask + 3u * i + 1u], st_mem[off_gmask + 3u * i + 2u]);
+    int hist_len = int(st_mem[2]);
+    for (int k = 0; k < hist_len; ++k) {
+        uint sl = uint(st_mem[16 + k]);
+        float ak = st_mem[34u + sl];
+        uint yo = off_ybuf + sl * stride + 3u * i;
+        q -= ak * vec3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
+    }
+
+    float isd = meta.y;
+    vec3 qs = q * ish;
+    vec3 wq = qs * isd;
+    st_mem[off_qself + 3u * i]      = qs.x;
+    st_mem[off_qself + 3u * i + 1u] = qs.y;
+    st_mem[off_qself + 3u * i + 2u] = qs.z;
+    st_mem[off_wq    + 3u * i]      = wq.x;
+    st_mem[off_wq    + 3u * i + 1u] = wq.y;
+    st_mem[off_wq    + 3u * i + 2u] = wq.z;
+
+    int last_sl = int(st_mem[11]);
+    if (last_sl >= 0) {
+        uint yo = off_ybuf + uint(last_sl) * stride + 3u * i;
+        vec3 yl = vec3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
+        vec3 yls = yl * ish;
+        vec3 wyl = yls * isd;
+        st_mem[off_ylself + 3u * i]      = yls.x;
+        st_mem[off_ylself + 3u * i + 1u] = yls.y;
+        st_mem[off_ylself + 3u * i + 2u] = yls.z;
+        st_mem[off_wyl    + 3u * i]      = wyl.x;
+        st_mem[off_wyl    + 3u * i + 1u] = wyl.y;
+        st_mem[off_wyl    + 3u * i + 2u] = wyl.z;
+    }
+}

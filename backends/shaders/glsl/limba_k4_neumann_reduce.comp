@@ -1,0 +1,136 @@
+#version 450
+/*
+ * Limba — GLSL 450 Compute Shader: Kernel 4 (Whitened Symmetric Neumann Gather + Reductions)
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ * Copyright (c) 2026 Charles Pritchard (CPritch)
+ *
+ * Dispatch: (ceil(num_vertices / 128), 1, 1)
+ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform LimbaParams {
+    uint  num_vertices;
+    uint  memory_m;
+    float neumann_w;
+    float c_strain;
+    float eta_up;
+    float eta_down;
+    float spike_snap;
+    float lm_damp;
+    float cos_min;
+    float kink_thresh;
+    float max_step;
+    float initial_scale;
+} params;
+
+layout(std430, set = 0, binding = 4) readonly buffer TopoBuf     { uint  topo_data[]; };
+layout(std430, set = 0, binding = 5) readonly buffer VertMetaBuf { vec4  vert_meta[]; };
+layout(std430, set = 0, binding = 6) buffer          StateBuf    { float st_mem[]; };
+layout(std430, set = 0, binding = 7) buffer          RedBuf      { uint  red_bits[]; };
+
+shared float s_red[128];
+
+void atomicAddFloat(uint idx, float val) {
+    if (val == 0.0) return;
+    uint old_bits = red_bits[idx];
+    uint assumed;
+    do {
+        assumed = old_bits;
+        uint new_bits = floatBitsToUint(uintBitsToFloat(assumed) + val);
+        old_bits = atomicCompSwap(red_bits[idx], assumed, new_bits);
+    } while (old_bits != assumed);
+}
+
+float wgReduceSum(float v) {
+    uint tid = gl_LocalInvocationID.x;
+    s_red[tid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    return s_red[0];
+}
+
+void main() {
+    bool active_step = (st_mem[8] <= 0.5);
+    uint i = gl_GlobalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = params.num_vertices;
+    bool valid = active_step && (i < n);
+
+    uint off_ish    = 96u + n;
+    uint off_gmask  = 96u + 4u * n;
+    uint off_wq     = 96u + 16u * n;
+    uint off_qself  = 96u + 19u * n;
+    uint off_wyl    = 96u + 22u * n;
+    uint off_ylself = 96u + 25u * n;
+    uint off_r0     = 96u + 28u * n;
+    uint off_ybuf   = 96u + 49u * n;
+
+    uint hist_len = active_step ? uint(st_mem[2]) : 0u;
+    int  last_sl  = active_step ? int(st_mem[11]) : -1;
+
+    vec3 r0 = vec3(0.0);
+    vec3 hy = vec3(0.0);
+
+    if (valid) {
+        vec3 s0 = vec3(0.0);
+        vec3 sy = vec3(0.0);
+        if (params.neumann_w > 0.0) {
+            uint beg = topo_data[i];
+            uint end = topo_data[i + 1u];
+            uint nb_base = n + 1u;
+            for (uint e = beg; e < end; ++e) {
+                uint j = topo_data[nb_base + e];
+                s0 += vec3(st_mem[off_wq + 3u * j], st_mem[off_wq + 3u * j + 1u], st_mem[off_wq + 3u * j + 2u]);
+                if (last_sl >= 0) {
+                    sy += vec3(st_mem[off_wyl + 3u * j], st_mem[off_wyl + 3u * j + 1u], st_mem[off_wyl + 3u * j + 2u]);
+                }
+            }
+        }
+        float ish   = st_mem[off_ish + i];
+        float w_isd = params.neumann_w * vert_meta[i].y;
+        vec3 qs = vec3(st_mem[off_qself + 3u * i], st_mem[off_qself + 3u * i + 1u], st_mem[off_qself + 3u * i + 2u]);
+        r0 = (qs + w_isd * s0) * ish;
+        st_mem[off_r0 + 3u * i]      = r0.x;
+        st_mem[off_r0 + 3u * i + 1u] = r0.y;
+        st_mem[off_r0 + 3u * i + 2u] = r0.z;
+        if (last_sl >= 0) {
+            vec3 yls = vec3(st_mem[off_ylself + 3u * i], st_mem[off_ylself + 3u * i + 1u], st_mem[off_ylself + 3u * i + 2u]);
+            hy = (yls + w_isd * sy) * ish;
+        }
+    }
+
+    float gr = 0.0;
+    if (valid) {
+        vec3 g = vec3(st_mem[off_gmask + 3u * i], st_mem[off_gmask + 3u * i + 1u], st_mem[off_gmask + 3u * i + 2u]);
+        gr = dot(g, r0);
+    }
+    float b_gr = wgReduceSum(gr);
+    if (tid == 0u && active_step) atomicAddFloat(7u, b_gr);
+
+    uint stride = 3u * n;
+    float yhy = 0.0;
+    if (valid && last_sl >= 0) {
+        uint yo = off_ybuf + uint(last_sl) * stride + 3u * i;
+        vec3 yl = vec3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
+        yhy = dot(yl, hy);
+    }
+    float b_yhy = wgReduceSum(yhy);
+    if (tid == 0u && active_step && last_sl >= 0) atomicAddFloat(8u, b_yhy);
+
+    for (uint k = 0u; k < 6u; ++k) {
+        bool active_k = (k < hist_len);
+        uint sl = active_k ? uint(st_mem[16u + k]) : 0u;
+        float yr = 0.0;
+        if (active_k && valid) {
+            uint yo = off_ybuf + sl * stride + 3u * i;
+            vec3 yk = vec3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
+            yr = dot(yk, r0);
+        }
+        float b_yr = wgReduceSum(yr);
+        if (tid == 0u && active_k) atomicAddFloat(28u + sl, b_yr);
+    }
+}

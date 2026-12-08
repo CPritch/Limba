@@ -1,0 +1,41 @@
+#version 450
+/*
+ * Limba — GLSL 450 Compute Shader: Begin Timestep
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ * Copyright (c) 2026 Charles Pritchard (CPritch)
+ *
+ * Dispatch: (1, 1, 1) once at the start of each physics timestep.
+ * Clears L-BFGS history while keeping physical curvature h_i and gain warm.
+ */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform LimbaParams {
+    uint  num_vertices;
+    uint  memory_m;
+    float neumann_w;
+    float c_strain;
+    float eta_up;
+    float eta_down;
+    float spike_snap;
+    float lm_damp;
+    float cos_min;
+    float kink_thresh;
+    float max_step;
+    float initial_scale;
+} params;
+
+layout(std430, set = 0, binding = 6) buffer StateBuf { float st_mem[]; };
+layout(std430, set = 0, binding = 7) buffer RedBuf   { uint  red_bits[]; };
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u) {
+        st_mem[0] = 0.0; // step_iter
+        st_mem[2] = 0.0; // hist_len
+        st_mem[4] = 0.0; // g_prev_norm
+    }
+    if (tid < 36u) {
+        red_bits[tid] = 0u;
+    }
+}

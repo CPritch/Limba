@@ -1,0 +1,80 @@
+#version 450
+/*
+ * Limba — GLSL 450 Compute Shader: Kernel 6 (Final Direction, SO(3) Step Clamp, Write Output)
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ * Copyright (c) 2026 Charles Pritchard (CPritch)
+ *
+ * Dispatch: (ceil(num_vertices / 128), 1, 1)
+ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform LimbaParams {
+    uint  num_vertices;
+    uint  memory_m;
+    float neumann_w;
+    float c_strain;
+    float eta_up;
+    float eta_down;
+    float spike_snap;
+    float lm_damp;
+    float cos_min;
+    float kink_thresh;
+    float max_step;
+    float initial_scale;
+} params;
+
+layout(std430, set = 0, binding = 3) writeonly buffer DeltaOutBuf { float delta_out[]; };
+layout(std430, set = 0, binding = 5) readonly  buffer VertMetaBuf { vec4  vert_meta[]; };
+layout(std430, set = 0, binding = 6) buffer           StateBuf    { float st_mem[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = params.num_vertices;
+    if (i >= n) return;
+
+    bool free_v = (vert_meta[i].z > 0.5);
+    uint off_ish   = 96u + n;
+    uint off_gmask = 96u + 4u * n;
+    uint off_lastg = 96u + 13u * n;
+    uint off_r0    = 96u + 28u * n;
+    uint off_sbuf  = 96u + 31u * n;
+
+    vec3 g = vec3(st_mem[off_gmask + 3u * i], st_mem[off_gmask + 3u * i + 1u], st_mem[off_gmask + 3u * i + 2u]);
+    vec3 u = vec3(0.0);
+
+    if (st_mem[8] > 1.5) {
+        u = vec3(0.0);
+    } else if (st_mem[8] > 0.5) {
+        u = st_mem[9] * g;
+    } else if (st_mem[12] > 0.5) {
+        float ish = st_mem[off_ish + i];
+        u = ((-0.7 / (1.0 + params.neumann_w)) * ish * ish) * g;
+    } else {
+        float ng = -st_mem[10];
+        u = ng * vec3(st_mem[off_r0 + 3u * i], st_mem[off_r0 + 3u * i + 1u], st_mem[off_r0 + 3u * i + 2u]);
+        int hist_len = int(st_mem[2]);
+        uint stride = 3u * n;
+        for (int k = 0; k < hist_len; ++k) {
+            uint sl = uint(st_mem[16 + k]);
+            float nc = -st_mem[40u + sl];
+            uint so = off_sbuf + sl * stride + 3u * i;
+            u += nc * vec3(st_mem[so], st_mem[so + 1u], st_mem[so + 2u]);
+        }
+    }
+
+    if (params.max_step > 0.0) {
+        float un = length(u);
+        if (un > params.max_step) {
+            u *= (params.max_step / un);
+        }
+    }
+    if (!free_v) u = vec3(0.0);
+
+    delta_out[3u * i]               = u.x;
+    delta_out[3u * i + 1u]          = u.y;
+    delta_out[3u * i + 2u]          = u.z;
+    st_mem[off_lastg + 3u * i]      = g.x;
+    st_mem[off_lastg + 3u * i + 1u] = g.y;
+    st_mem[off_lastg + 3u * i + 2u] = g.z;
+}

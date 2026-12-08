@@ -1,0 +1,197 @@
+#version 450
+/*
+ * Limba — GLSL 450 Compute Shader: Kernel 1 (Prep, Strain Curvature, Reductions)
+ * SPDX-License-Identifier: MIT OR Apache-2.0
+ * Copyright (c) 2026 Charles Pritchard (CPritch)
+ *
+ * Dispatch: (ceil(num_vertices / 128), 1, 1)
+ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform LimbaParams {
+    uint  num_vertices;
+    uint  memory_m;
+    float neumann_w;
+    float c_strain;
+    float eta_up;
+    float eta_down;
+    float spike_snap;
+    float lm_damp;
+    float cos_min;
+    float kink_thresh;
+    float max_step;
+    float initial_scale;
+} params;
+
+layout(std430, set = 0, binding = 1) readonly buffer GradBuf      { float grad_in[]; };
+layout(std430, set = 0, binding = 2) readonly buffer PrevDeltaBuf { float prev_delta_in[]; };
+layout(std430, set = 0, binding = 4) readonly buffer TopoBuf      { uint  topo_data[]; };
+layout(std430, set = 0, binding = 5) readonly buffer VertMetaBuf  { vec4  vert_meta[]; };
+layout(std430, set = 0, binding = 6) buffer          StateBuf     { float st_mem[]; };
+layout(std430, set = 0, binding = 7) buffer          RedBuf       { uint  red_bits[]; };
+
+shared float s_red[128];
+
+void atomicAddFloat(uint idx, float val) {
+    if (val == 0.0) return;
+    uint old_bits = red_bits[idx];
+    uint assumed;
+    do {
+        assumed = old_bits;
+        uint new_bits = floatBitsToUint(uintBitsToFloat(assumed) + val);
+        old_bits = atomicCompSwap(red_bits[idx], assumed, new_bits);
+    } while (old_bits != assumed);
+}
+
+void atomicMaxNonNegFloat(uint idx, float val) {
+    if (val <= 0.0) return;
+    atomicMax(red_bits[idx], floatBitsToUint(val));
+}
+
+float wgReduceSum(float v) {
+    uint tid = gl_LocalInvocationID.x;
+    s_red[tid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    return s_red[0];
+}
+
+float wgReduceMax(float v) {
+    uint tid = gl_LocalInvocationID.x;
+    s_red[tid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] = max(s_red[tid], s_red[tid + s]);
+        barrier();
+    }
+    return s_red[0];
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = params.num_vertices;
+    bool valid = (i < n);
+    vec4 meta = valid ? vert_meta[i] : vec4(0.0);
+    bool free_v = valid && (meta.z > 0.5);
+
+    uint off_den2  = 96u + 2u * n;
+    uint off_y2    = 96u + 3u * n;
+    uint off_gmask = 96u + 4u * n;
+    uint off_umask = 96u + 7u * n;
+    uint off_ycur  = 96u + 10u * n;
+    uint off_lastg = 96u + 13u * n;
+    uint off_sbuf  = 96u + 31u * n;
+    uint off_ybuf  = 96u + 49u * n;
+
+    vec3 g = vec3(0.0);
+    if (free_v) {
+        g = vec3(grad_in[3u * i], grad_in[3u * i + 1u], grad_in[3u * i + 2u]);
+    }
+    if (valid) {
+        st_mem[off_gmask + 3u * i]      = g.x;
+        st_mem[off_gmask + 3u * i + 1u] = g.y;
+        st_mem[off_gmask + 3u * i + 2u] = g.z;
+    }
+
+    float gn2 = dot(g, g);
+    float b_gn2  = wgReduceSum(gn2);
+    float b_gmax = wgReduceMax(gn2);
+    if (tid == 0u) {
+        atomicAddFloat(0u, b_gn2);
+        atomicMaxNonNegFloat(1u, b_gmax);
+    }
+
+    bool has_prev = (st_mem[0] > 0.5);
+    vec3 u = vec3(0.0);
+    vec3 y = vec3(0.0);
+    float u2 = 0.0, y2 = 0.0, sy = 0.0, ug = 0.0, den2 = 0.0;
+
+    if (has_prev) {
+        if (free_v) {
+            u = vec3(prev_delta_in[3u * i], prev_delta_in[3u * i + 1u], prev_delta_in[3u * i + 2u]);
+            vec3 lg = vec3(st_mem[off_lastg + 3u * i], st_mem[off_lastg + 3u * i + 1u], st_mem[off_lastg + 3u * i + 2u]);
+            y = g - lg;
+        }
+        if (valid) {
+            st_mem[off_umask + 3u * i]      = u.x;
+            st_mem[off_umask + 3u * i + 1u] = u.y;
+            st_mem[off_umask + 3u * i + 2u] = u.z;
+            st_mem[off_ycur  + 3u * i]      = y.x;
+            st_mem[off_ycur  + 3u * i + 1u] = y.y;
+            st_mem[off_ycur  + 3u * i + 2u] = y.z;
+        }
+
+        u2 = dot(u, u);
+        y2 = dot(y, y);
+        sy = dot(u, y);
+        ug = dot(u, g);
+        den2 = u2;
+
+        if (free_v && params.c_strain > 0.0) {
+            vec3 s_sum = u;
+            float su2 = u2;
+            uint beg = topo_data[i];
+            uint end = topo_data[i + 1u];
+            uint nb_base = n + 1u;
+            for (uint e = beg; e < end; ++e) {
+                uint j = topo_data[nb_base + e];
+                if (vert_meta[j].z > 0.5) {
+                    vec3 nu = vec3(prev_delta_in[3u * j], prev_delta_in[3u * j + 1u], prev_delta_in[3u * j + 2u]);
+                    s_sum += nu;
+                    su2 += dot(nu, nu);
+                }
+            }
+            float id = meta.x;
+            float strain2 = max(u2 - 2.0 * dot(u, s_sum) * id + su2 * id, 0.0);
+            den2 = u2 + params.c_strain * strain2;
+        }
+        if (valid) {
+            st_mem[off_den2 + i] = den2;
+            st_mem[off_y2   + i] = y2;
+        }
+    }
+
+    float r_u2   = wgReduceSum(u2);
+    float r_y2   = wgReduceSum(y2);
+    float r_sy   = wgReduceSum(sy);
+    float r_ug   = wgReduceSum(ug);
+    float r_den2 = wgReduceSum(den2);
+    if (tid == 0u && has_prev) {
+        atomicAddFloat(2u,  r_u2);
+        atomicAddFloat(3u,  r_y2);
+        atomicAddFloat(4u,  r_sy);
+        atomicAddFloat(5u,  r_den2);
+        atomicAddFloat(6u,  r_y2);
+        atomicAddFloat(34u, r_ug);
+    }
+
+    uint hist_len = has_prev ? uint(st_mem[2]) : 0u;
+    uint stride = 3u * n;
+    for (uint k = 0u; k < 6u; ++k) {
+        bool active_k = (k < hist_len);
+        uint sl = active_k ? uint(st_mem[16u + k]) : 0u;
+        float d_sg = 0.0, d_sy = 0.0, d_uy = 0.0;
+        if (active_k && valid) {
+            uint so = off_sbuf + sl * stride + 3u * i;
+            uint yo = off_ybuf + sl * stride + 3u * i;
+            vec3 sk = vec3(st_mem[so], st_mem[so + 1u], st_mem[so + 2u]);
+            vec3 yk = vec3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
+            d_sg = dot(sk, g);
+            d_sy = dot(sk, y);
+            d_uy = dot(u, yk);
+        }
+        float b_sg = wgReduceSum(d_sg);
+        float b_sy = wgReduceSum(d_sy);
+        float b_uy = wgReduceSum(d_uy);
+        if (tid == 0u && active_k) {
+            atomicAddFloat(10u + sl, b_sg);
+            atomicAddFloat(16u + sl, b_sy);
+            atomicAddFloat(22u + sl, b_uy);
+        }
+    }
+}

@@ -1,0 +1,14 @@
+[configuration]
+
+entry_symbol = "limba_library_init"
+compatibility_minimum = "4.5"
+reloadable = true
+
+[libraries]
+
+linux.debug.x86_64 = "res://bin/liblimba_godot.so"
+linux.release.x86_64 = "res://bin/liblimba_godot.so"
+macos.debug = "res://bin/liblimba_godot.dylib"
+macos.release = "res://bin/liblimba_godot.dylib"
+windows.debug.x86_64 = "res://bin/limba_godot.dll"
+windows.release.x86_64 = "res://bin/limba_godot.dll"
