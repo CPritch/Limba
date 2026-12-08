@@ -18,7 +18,7 @@ Both scenes run **Standard L-BFGS (`m=6`)** against **Limba (`m=6`)** on the exa
 | 1000:1 Armored Silk Banner (Wind + Sweeping Collider) | 1000:1 Gold-Trimmed Silk Canopy (Twin-Sphere Impact) |
 | :---: | :---: |
 | ![Armored Silk Banner Comparison](assets/showcase_armored_cape.gif) | ![Silk Canopy Drape Comparison](assets/showcase_silk_drape.gif) |
-| *Rigid gold border + crest stitched to soft silk (1,296 verts). L-BFGS stretches 92% and tears around the collider; Limba keeps the crest intact with 0 mm penetration.* | *3,600-vertex canopy with stiff gold border and inner ring (15 iters/frame). L-BFGS punches 49 mm through both spheres; Limba wraps cleanly over the saddle.* |
+| *Rigid gold border + crest stitched to soft silk (1,600 verts). L-BFGS stretches 99% and tears around the collider; Limba keeps the crest intact with 0 mm penetration.* | *2,304-vertex canopy with stiff gold border and inner ring (15 iters/frame). L-BFGS stretches 63% with quad poke-through on the spheres; Limba drapes cleanly with 0 mm penetration.* |
 
 ---
 
@@ -34,7 +34,7 @@ Measured optimizer-only round-trip cost at **15 iterations/frame** (median of 5 
 
 - **Zero CPU-GPU syncs**: CUDA, Triton, GLSL, WGSL, and HLSL backends execute the entire iteration inside GPU command buffers or CUDA Graphs without a single host readback.
 - **Zero heap allocations**: all working buffers are allocated once at mesh initialization (~268 bytes per vertex).
-- **Godot 4.7.2 live demo**: a 784-vertex 100:1 mixed-stiffness cloth with sphere and floor collision runs end-to-end (forces + Limba + mesh update) in **`0.98 ms/frame`** on CPU.
+- **Godot 4.7.2 live playpen**: 4 simultaneous multi-material cloths (2,920 vertices total, 500:1 mixed stiffness, interactive mouse grabbing and force blasts) run end-to-end in **`4.41 ms/frame`** on CPU.
 
 ---
 
@@ -105,7 +105,7 @@ Open [`godot/demo/project.godot`](godot/demo/project.godot) in Godot and press P
 godot --path godot/demo
 ```
 
-Controls in the demo: `Space` toggles Limba vs. Gradient Descent, `H` toggles 100:1 mixed stiffness, `1`/`2`/`3` switches pin modes, and `R` resets. See [`godot/README.md`](godot/README.md) for the `LimbaOptimizer` GDScript API.
+Controls in the interactive playpen: **Left-Drag** grabs any cloth vertex or the metallic collider sphere, **Right-Click** fires a 3D force blast, **Middle-Drag / Scroll** orbits and zooms, `Space` toggles Limba vs. Gradient Descent, `W` toggles wind, `H` toggles 500:1 mixed materials vs. 1:1 uniform, and `R` resets. See [`godot/README.md`](godot/README.md) for the `LimbaOptimizer` GDScript API.
 
 ---
 
