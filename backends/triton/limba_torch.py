@@ -21,6 +21,12 @@ class LimbaConfig:
     max_step: float = 0.05
     initial_scale: float = 1e-4
 
+    @classmethod
+    def for_substep(cls, dt_sub: float) -> "LimbaConfig":
+        """Substep-stabilized v1.1 preset (prevents stale-curvature decay blowups across substeps)."""
+        max_s = min(0.05, 3.0 * float(dt_sub)) if dt_sub > 0.0 else 0.05
+        return cls(memory_m=2, eta_down=0.02, max_step=max_s)
+
 
 def build_off_diag_csr(num_vertices: int, row_ptr: torch.Tensor, neighbors: torch.Tensor):
     """Strip self-loops and duplicates from CSR adjacency on CPU/GPU."""
@@ -199,9 +205,8 @@ class LimbaTorch:
             self.s_hist.clear(); self.y_hist.clear()
 
         if self.cfg.max_step > 0.0:
-            u_max = out.norm(dim=-1).max().item()
-            if u_max > self.cfg.max_step:
-                out = out * (self.cfg.max_step / u_max)
+            un = out.norm(dim=-1, keepdim=True)
+            out = torch.where(un > self.cfg.max_step, out * (self.cfg.max_step / un.clamp_min(1e-12)), out)
 
         out = out.masked_fill(pin, 0.0)
         self.last_grad.copy_(g)

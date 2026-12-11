@@ -135,6 +135,56 @@ int main() {
     cudaFree(dg); cudaFree(dd);
     limba_cuda_destroy(gpu);
 
+    // 1b. Bit-exact multi-block GPU determinism (N=1024 -> 8 CUDA blocks, 3 identical runs)
+    {
+        std::vector<int32_t> drp, dnb, ded;
+        std::vector<uint8_t> dpin;
+        std::vector<float> dek;
+        build_grid(32, 32, 100.0f, drp, dnb, dpin, ded, dek);
+        const int dn = 1024;
+        LimbaConfig dcfg = limba_substep_config(1.0f / 300.0f);
+        std::vector<float> x_init(3 * dn, 0.0f);
+        std::mt19937 drng(7);
+        for (int i = 0; i < dn; ++i) {
+            if (!dpin[i]) {
+                x_init[3 * i + 0] = nd(drng);
+                x_init[3 * i + 1] = nd(drng);
+                x_init[3 * i + 2] = nd(drng);
+            }
+        }
+        std::vector<float> ref_x;
+        for (int run = 0; run < 3; ++run) {
+            LimbaCudaContext* dctx = limba_cuda_create_from_csr(dn, drp.data(), dnb.data(), dpin.data(), &dcfg);
+            float *bg = nullptr, *bd = nullptr;
+            cudaMalloc(&bg, 3 * dn * sizeof(float));
+            cudaMalloc(&bd, 3 * dn * sizeof(float));
+            std::vector<float> x = x_init, g(3 * dn), d(3 * dn);
+            for (int step = 0; step < 3; ++step) {
+                limba_cuda_begin_step(dctx, 0);
+                for (int it = 0; it < 6; ++it) {
+                    eval_quad(dn, ded, dek, x, g);
+                    cudaMemcpy(bg, g.data(), 3 * dn * sizeof(float), cudaMemcpyHostToDevice);
+                    limba_cuda_iterate(dctx, bg, nullptr, bd, 0);
+                    cudaMemcpy(d.data(), bd, 3 * dn * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int i = 0; i < 3 * dn; ++i) x[i] += d[i];
+                }
+            }
+            cudaFree(bg); cudaFree(bd);
+            limba_cuda_destroy(dctx);
+            if (run == 0) {
+                ref_x = x;
+            } else {
+                float max_diff = 0.0f;
+                for (int i = 0; i < 3 * dn; ++i) max_diff = std::max(max_diff, std::fabs(x[i] - ref_x[i]));
+                if (max_diff != 0.0f) {
+                    std::fprintf(stderr, "CUDA DETERMINISM FAILED on run %d: max_diff=%.3e\n", run, max_diff);
+                    return 1;
+                }
+            }
+        }
+        std::printf("[CUDA Determinism 32x32] 3 runs bit-exact (max_diff=0.0)\n");
+    }
+
     // 2. Native CUDA Microbenchmark at 1,024 / 5,184 / 13,225 vertices (eager & CUDA-Graph!)
     for (int side : {32, 72, 115}) {
         std::vector<int32_t> brp, bnb, bed;

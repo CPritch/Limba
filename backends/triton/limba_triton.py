@@ -33,13 +33,14 @@ def _k1_prep_curv_reduce(
     NEIGHBORS, BLOCK_DEG, INV_DEG_SELF,
     S_BUF, Y_BUF,
     G_OUT, U_OUT, Y_OUT, DEN2_OUT, Y2_OUT,
-    ST, RED,
+    ST, PARTIALS,
     N, PADDED: tl.constexpr, USE_U_IN: tl.constexpr,
     C_STRAIN: tl.constexpr, BM: tl.constexpr,
 ):
     """Pass 1: Mask g/u, compute y = g - last_g, strain-inclusive denom2 via 1-hop gather of u,
-    and accumulate all Pass-1 dot-product reductions into RED."""
+    and store per-block partial reductions into PARTIALS (zero atomics, 100% deterministic)."""
     pid = tl.program_id(0)
+    pbase = pid * RED_SIZE
     rows = pid * BM + tl.arange(0, BM)
     valid = rows < N
     is_pin = tl.load(PIN + rows, valid, 1) != 0
@@ -53,8 +54,8 @@ def _k1_prep_curv_reduce(
     tl.store(G_OUT + rows * 3 + 2, gz, valid)
 
     gn2 = gx * gx + gy * gy + gz * gz
-    tl.atomic_add(RED + 0, tl.sum(gn2, 0))
-    tl.atomic_max(RED + 1, tl.max(gn2, 0))
+    tl.store(PARTIALS + pbase + 0, tl.sum(gn2, 0))
+    tl.store(PARTIALS + pbase + 1, tl.max(gn2, 0))
 
     step_iter = tl.load(ST + 0)
     if step_iter > 0.5:
@@ -80,10 +81,10 @@ def _k1_prep_curv_reduce(
         y2 = yx * yx + yy * yy + yz * yz
         sy = ux * yx + uy * yy + uz * yz
         ug = ux * gx + uy * gy + uz * gz
-        tl.atomic_add(RED + 2, tl.sum(u2, 0))
-        tl.atomic_add(RED + 3, tl.sum(y2, 0))
-        tl.atomic_add(RED + 4, tl.sum(sy, 0))
-        tl.atomic_add(RED + 34, tl.sum(ug, 0))
+        tl.store(PARTIALS + pbase + 2, tl.sum(u2, 0))
+        tl.store(PARTIALS + pbase + 3, tl.sum(y2, 0))
+        tl.store(PARTIALS + pbase + 4, tl.sum(sy, 0))
+        tl.store(PARTIALS + pbase + 34, tl.sum(ug, 0))
 
         if C_STRAIN > 0.0:
             sx = ux
@@ -115,8 +116,8 @@ def _k1_prep_curv_reduce(
 
         tl.store(DEN2_OUT + rows, den2, valid)
         tl.store(Y2_OUT + rows, y2, valid)
-        tl.atomic_add(RED + 5, tl.sum(den2, 0))
-        tl.atomic_add(RED + 6, tl.sum(y2, 0))
+        tl.store(PARTIALS + pbase + 5, tl.sum(den2, 0))
+        tl.store(PARTIALS + pbase + 6, tl.sum(y2, 0))
 
         hist_len = tl.load(ST + 2).to(tl.int32)
         stride = PADDED * 3
@@ -130,26 +131,72 @@ def _k1_prep_curv_reduce(
                 ykx = tl.load(Y_BUF + base + rows * 3 + 0, valid, 0.0)
                 yky = tl.load(Y_BUF + base + rows * 3 + 1, valid, 0.0)
                 ykz = tl.load(Y_BUF + base + rows * 3 + 2, valid, 0.0)
-                tl.atomic_add(RED + 10 + sl, tl.sum(skx * gx + sky * gy + skz * gz, 0))
-                tl.atomic_add(RED + 16 + sl, tl.sum(skx * yx + sky * yy + skz * yz, 0))
-                tl.atomic_add(RED + 22 + sl, tl.sum(ux * ykx + uy * yky + uz * ykz, 0))
+                tl.store(PARTIALS + pbase + 10 + sl, tl.sum(skx * gx + sky * gy + skz * gz, 0))
+                tl.store(PARTIALS + pbase + 16 + sl, tl.sum(skx * yx + sky * yy + skz * yz, 0))
+                tl.store(PARTIALS + pbase + 22 + sl, tl.sum(ux * ykx + uy * yky + uz * ykz, 0))
 
 
 @triton.jit
 def _k2_scalar_loop1(
-    ST, RED, N,
+    ST, RED, PARTIALS, NUM_BLOCKS, N,
     MEM_M: tl.constexpr, W_NEU: tl.constexpr, LM_DAMP: tl.constexpr,
     COS_MIN: tl.constexpr, KINK_THRESH: tl.constexpr,
     MAX_STEP: tl.constexpr, INIT_SCALE: tl.constexpr,
 ):
-    """Pass 2 (1 thread): Ring-buffer management, Gram matrix update, and exact Scalar Loop 1!"""
+    """Pass 2 (1 thread): Deterministic ascending-order reduction, ring-buffer management, and Scalar Loop 1!"""
     step_iter = tl.load(ST + 0)
     has_h = tl.load(ST + 1)
     hist_len = tl.load(ST + 2).to(tl.int32)
     g_prev_norm = tl.load(ST + 4)
 
-    g_norm2 = tl.load(RED + 0)
-    g_vmax2 = tl.load(RED + 1)
+    acc0 = tl.full((), 0.0, tl.float64)
+    max1 = tl.full((), 0.0, tl.float32)
+    for b in range(NUM_BLOCKS):
+        pb = b * RED_SIZE
+        acc0 += tl.load(PARTIALS + pb + 0).to(tl.float64)
+        v1 = tl.load(PARTIALS + pb + 1)
+        max1 = tl.maximum(max1, v1)
+    g_norm2 = acc0.to(tl.float32)
+    g_vmax2 = max1
+    tl.store(RED + 0, g_norm2)
+    tl.store(RED + 1, g_vmax2)
+
+    if step_iter > 0.5:
+        a2 = tl.full((), 0.0, tl.float64)
+        a3 = tl.full((), 0.0, tl.float64)
+        a4 = tl.full((), 0.0, tl.float64)
+        a5 = tl.full((), 0.0, tl.float64)
+        a6 = tl.full((), 0.0, tl.float64)
+        a34 = tl.full((), 0.0, tl.float64)
+        for b in range(NUM_BLOCKS):
+            pb = b * RED_SIZE
+            a2 += tl.load(PARTIALS + pb + 2).to(tl.float64)
+            a3 += tl.load(PARTIALS + pb + 3).to(tl.float64)
+            a4 += tl.load(PARTIALS + pb + 4).to(tl.float64)
+            a5 += tl.load(PARTIALS + pb + 5).to(tl.float64)
+            a6 += tl.load(PARTIALS + pb + 6).to(tl.float64)
+            a34 += tl.load(PARTIALS + pb + 34).to(tl.float64)
+        tl.store(RED + 2, a2.to(tl.float32))
+        tl.store(RED + 3, a3.to(tl.float32))
+        tl.store(RED + 4, a4.to(tl.float32))
+        tl.store(RED + 5, a5.to(tl.float32))
+        tl.store(RED + 6, a6.to(tl.float32))
+        tl.store(RED + 34, a34.to(tl.float32))
+        for k in range(MAX_M):
+            if k < hist_len:
+                sl = tl.load(ST + 16 + k).to(tl.int32)
+                asg = tl.full((), 0.0, tl.float64)
+                asy = tl.full((), 0.0, tl.float64)
+                auy = tl.full((), 0.0, tl.float64)
+                for b in range(NUM_BLOCKS):
+                    pb = b * RED_SIZE
+                    asg += tl.load(PARTIALS + pb + 10 + sl).to(tl.float64)
+                    asy += tl.load(PARTIALS + pb + 16 + sl).to(tl.float64)
+                    auy += tl.load(PARTIALS + pb + 22 + sl).to(tl.float64)
+                tl.store(RED + 10 + sl, asg.to(tl.float32))
+                tl.store(RED + 16 + sl, asy.to(tl.float32))
+                tl.store(RED + 22 + sl, auy.to(tl.float32))
+
     g_norm = tl.sqrt(tl.maximum(g_norm2, 0.0))
     g_vmax = tl.sqrt(tl.maximum(g_vmax2, 0.0))
     tl.store(ST + 15, g_norm)
@@ -379,16 +426,17 @@ def _k3_curv_and_whiten(
 def _k4_neumann_reduce(
     G_MASK, WQ, QSELF, WYL, YLSELF, ISH, INV_SQRT_OFF_DEG,
     NEIGHBORS, BLOCK_DEG, Y_BUF,
-    R0_OUT, ST, RED,
+    R0_OUT, ST, PARTIALS,
     N, PADDED: tl.constexpr, W_NEU: tl.constexpr, BM: tl.constexpr,
 ):
     """Pass 4: Single coalesced 1-hop gather applying H_0 to q (and y_last),
-    plus fused dot-product reductions v_Y = Y^T r0, g.r0, and y_last.H_0(y_last)."""
+    plus deterministic per-block partial dot products (zero atomics)."""
     is_cold = tl.load(ST + 8)
     if is_cold > 0.5:
         return
 
     pid = tl.program_id(0)
+    pbase = pid * RED_SIZE
     rows = pid * BM + tl.arange(0, BM)
     valid = rows < N
 
@@ -428,7 +476,7 @@ def _k4_neumann_reduce(
     gx = tl.load(G_MASK + rows * 3 + 0, valid, 0.0)
     gy = tl.load(G_MASK + rows * 3 + 1, valid, 0.0)
     gz = tl.load(G_MASK + rows * 3 + 2, valid, 0.0)
-    tl.atomic_add(RED + 7, tl.sum(gx * r0x + gy * r0y + gz * r0z, 0))
+    tl.store(PARTIALS + pbase + 7, tl.sum(gx * r0x + gy * r0y + gz * r0z, 0))
 
     stride = PADDED * 3
     if last_sl >= 0:
@@ -439,7 +487,7 @@ def _k4_neumann_reduce(
         ylx = tl.load(Y_BUF + lbase + rows * 3 + 0, valid, 0.0)
         yly = tl.load(Y_BUF + lbase + rows * 3 + 1, valid, 0.0)
         ylz = tl.load(Y_BUF + lbase + rows * 3 + 2, valid, 0.0)
-        tl.atomic_add(RED + 8, tl.sum(ylx * hyx + yly * hyy + ylz * hyz, 0))
+        tl.store(PARTIALS + pbase + 8, tl.sum(ylx * hyx + yly * hyy + ylz * hyz, 0))
 
     for k in range(MAX_M):
         if k < hist_len:
@@ -448,15 +496,14 @@ def _k4_neumann_reduce(
             ykx = tl.load(Y_BUF + base + rows * 3 + 0, valid, 0.0)
             yky = tl.load(Y_BUF + base + rows * 3 + 1, valid, 0.0)
             ykz = tl.load(Y_BUF + base + rows * 3 + 2, valid, 0.0)
-            tl.atomic_add(RED + 28 + sl, tl.sum(ykx * r0x + yky * r0y + ykz * r0z, 0))
+            tl.store(PARTIALS + pbase + 28 + sl, tl.sum(ykx * r0x + yky * r0y + ykz * r0z, 0))
 
 
 @triton.jit
-def _k5_scalar_loop2(ST, RED, W_NEU: tl.constexpr):
-    """Pass 5 (1 thread): Rayleigh gamma, exact Scalar Loop 2, and scalar descent check!"""
+def _k5_scalar_loop2(ST, RED, PARTIALS, NUM_BLOCKS, W_NEU: tl.constexpr):
+    """Pass 5 (1 thread): Deterministic ascending-order reduction, Rayleigh gamma, Scalar Loop 2, and descent check!"""
     is_cold = tl.load(ST + 8)
     if is_cold > 0.5:
-        # Reset RED[0..35] for next iter!
         for i in range(RED_SIZE):
             tl.store(RED + i, 0.0)
         return
@@ -466,6 +513,24 @@ def _k5_scalar_loop2(ST, RED, W_NEU: tl.constexpr):
         tl.store(ST + 1, 1.0)  # has_h = true
 
     hist_len = tl.load(ST + 2).to(tl.int32)
+    last_sl_r = tl.load(ST + 11).to(tl.int32)
+    a7 = tl.full((), 0.0, tl.float64)
+    a8 = tl.full((), 0.0, tl.float64)
+    for b in range(NUM_BLOCKS):
+        pb = b * RED_SIZE
+        a7 += tl.load(PARTIALS + pb + 7).to(tl.float64)
+        if last_sl_r >= 0:
+            a8 += tl.load(PARTIALS + pb + 8).to(tl.float64)
+    tl.store(RED + 7, a7.to(tl.float32))
+    if last_sl_r >= 0:
+        tl.store(RED + 8, a8.to(tl.float32))
+    for k in range(MAX_M):
+        if k < hist_len:
+            sl = tl.load(ST + 16 + k).to(tl.int32)
+            ayr = tl.full((), 0.0, tl.float64)
+            for b in range(NUM_BLOCKS):
+                ayr += tl.load(PARTIALS + b * RED_SIZE + 28 + sl).to(tl.float64)
+            tl.store(RED + 28 + sl, ayr.to(tl.float32))
     gain = tl.load(ST + 3)
     kink = tl.load(ST + 14)
     def_g = 1.0 / (1.0 + W_NEU)
@@ -677,6 +742,8 @@ class LimbaTriton:
 
         self.st = torch.zeros(_ST_SIZE, dtype=torch.float32, device=device)
         self.red = torch.zeros(_RED_SIZE, dtype=torch.float32, device=device)
+        self.num_blocks = triton.cdiv(self.n, self.bm)
+        self.partials = torch.zeros((self.num_blocks, _RED_SIZE), dtype=torch.float32, device=device)
         self.reset_all()
 
     @classmethod
@@ -731,11 +798,11 @@ class LimbaTriton:
             self.neighbors, self.block_deg, self.inv_deg_self,
             self.s_buf, self.y_buf,
             self.g_mask, self.u_mask, self.y_cur, self.den2, self.y2,
-            self.st, self.red,
+            self.st, self.partials,
             self.n, self.padded, use_u, self.cfg.c_strain, self.bm, num_warps=4,
         )
         _k2_scalar_loop1[(1,)](
-            self.st, self.red, self.n,
+            self.st, self.red, self.partials, self.num_blocks, self.n,
             self.cfg.memory_m, self.cfg.neumann_w, self.cfg.lm_damp,
             self.cfg.cos_min, self.cfg.kink_thresh,
             self.cfg.max_step, self.cfg.initial_scale, num_warps=1,
@@ -750,10 +817,10 @@ class LimbaTriton:
         _k4_neumann_reduce[grid](
             self.g_mask, self.wq, self.qself, self.wyl, self.ylself, self.ish, self.inv_sqrt_off_deg,
             self.neighbors, self.block_deg, self.y_buf,
-            self.r0, self.st, self.red,
+            self.r0, self.st, self.partials,
             self.n, self.padded, self.cfg.neumann_w, self.bm, num_warps=4,
         )
-        _k5_scalar_loop2[(1,)](self.st, self.red, self.cfg.neumann_w, num_warps=1)
+        _k5_scalar_loop2[(1,)](self.st, self.red, self.partials, self.num_blocks, self.cfg.neumann_w, num_warps=1)
         _k6_finish[grid](
             self.g_mask, self.r0, self.ish, self.s_buf, self.pinned,
             out_buf, self.last_g, self.last_p, self.st,

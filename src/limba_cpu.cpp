@@ -300,6 +300,17 @@ LimbaConfig limba_default_config(void) {
     return c;
 }
 
+LimbaConfig limba_substep_config(float dt_sub) {
+    LimbaConfig c = limba_default_config();
+    c.memory_m = 2;
+    c.eta_down = 0.02f;
+    if (dt_sub > 0.0f) {
+        const float scaled = 3.0f * dt_sub;
+        c.max_step = (scaled < 0.05f) ? scaled : 0.05f;
+    }
+    return c;
+}
+
 LimbaContext* limba_create_from_csr(
     int32_t            num_vertices,
     const int32_t*     row_ptr,
@@ -726,23 +737,21 @@ void limba_iterate(
         }
     }
 
-    /* Optional SO(3)-invariant trust-region max-step clamp (Euclidean vertex norm) & pin mask. */
+    /* Optional SO(3)-invariant per-vertex trust-region max-step clamp (Euclidean vertex norm) & pin mask. */
     if (ctx->cfg.max_step > 0.0f) {
-        float u_max2 = 0.0f;
-        #pragma omp parallel for reduction(max:u_max2) schedule(static) if(N >= kOmpThreshold)
+        const float max_s = ctx->cfg.max_step;
+        const float max_s2 = max_s * max_s;
+        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
         for (int32_t i = 0; i < N; ++i) {
             const float ux = out_delta_xyz[3 * i + 0];
             const float uy = out_delta_xyz[3 * i + 1];
             const float uz = out_delta_xyz[3 * i + 2];
             const float n2 = ux * ux + uy * uy + uz * uz;
-            if (n2 > u_max2) u_max2 = n2;
-        }
-        const float u_max = std::sqrt(u_max2);
-        if (u_max > ctx->cfg.max_step) {
-            const float s = ctx->cfg.max_step / u_max;
-            #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
-            for (int32_t idx = 0; idx < M3; ++idx) {
-                out_delta_xyz[idx] *= s;
+            if (n2 > max_s2) {
+                const float s = max_s / std::sqrt(n2);
+                out_delta_xyz[3 * i + 0] = ux * s;
+                out_delta_xyz[3 * i + 1] = uy * s;
+                out_delta_xyz[3 * i + 2] = uz * s;
             }
         }
     }

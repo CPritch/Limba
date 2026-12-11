@@ -150,7 +150,37 @@ def test_cuda_graph_capture():
     print("  -> CUDA GRAPH CAPTURE PASSED (100% ZERO HOST SYNCS)!")
 
 
+def test_substep_config_and_determinism():
+    """Verify LimbaConfig.for_substep and bit-exact multi-block GPU determinism across 3 runs!"""
+    sc = LimbaConfig.for_substep(1.0 / 300.0)
+    assert sc.memory_m == 2 and abs(sc.eta_down - 0.02) < 1e-6 and abs(sc.max_step - 0.01) < 1e-6
+    sc_coarse = LimbaConfig.for_substep(1.0 / 30.0)
+    assert abs(sc_coarse.max_step - 0.05) < 1e-6
+
+    device = torch.device("cuda")
+    # 32x32 = 1024 verts (8 Triton blocks of 128) -> exercises multi-block reduction determinism
+    n, row_ptr, neighbors, pinned, H, x0 = build_grid_problem(32, 32, device=device)
+
+    results = []
+    for _ in range(3):
+        opt = LimbaTriton(n, row_ptr, neighbors, pinned, sc)
+        x = x0.clone()
+        for _step in range(3):
+            opt.begin_step()
+            for _it in range(6):
+                g = H @ x
+                x = x + opt.iterate(g)
+        results.append(x)
+
+    assert torch.equal(results[0], results[1]) and torch.equal(results[0], results[2]), (
+        f"Non-deterministic Triton output: max_diff="
+        f"{(results[0] - results[1]).abs().max().item():.3e} / {(results[0] - results[2]).abs().max().item():.3e}"
+    )
+    print("[Triton Determinism 32x32] 3 runs bit-exact (max_diff=0.0) + for_substep PASSED!")
+
+
 if __name__ == "__main__":
     test_triton_vs_torch_parity()
     test_cuda_graph_capture()
+    test_substep_config_and_determinism()
     print("ALL TRITON GPU TESTS PASSED!")

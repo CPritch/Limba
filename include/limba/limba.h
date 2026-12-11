@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 #define LIMBA_VERSION_MAJOR 0
-#define LIMBA_VERSION_MINOR 1
+#define LIMBA_VERSION_MINOR 2
 #define LIMBA_VERSION_PATCH 0
 
 /* Maximum L-BFGS history depth supported without dynamic inner-loop allocations. */
@@ -55,12 +55,19 @@ typedef struct LimbaConfig {
     float   spike_snap;     /* Instant curvature snap threshold (>0, default: 4.0) */
     float   cos_min;        /* Minimum cos(s, y) to accept curvature pair (default: 0.02) */
     float   kink_thresh;    /* Reset L-BFGS buffer if ||g_k|| > kink_thresh * ||g_{k-1}|| (default: 2.0) */
-    float   max_step;       /* Per-component trust-region step cap in world units (default: 0.05; <=0 disables) */
+    float   max_step;       /* Per-vertex SO(3)-invariant Euclidean step cap in world units (default: 0.05; <=0 disables) */
     float   initial_scale;  /* Cold-start step scale on very first iteration (default: 1e-4) */
 } LimbaConfig;
 
-/* Returns universal defaults ("Limba C6") validated across cloth, 1000:1 beams, and PDEs. */
+/* Returns universal defaults ("Limba C6") validated across 100:1-1000:1 volumetric FEM and PDEs. */
 LIMBA_API LimbaConfig limba_default_config(void);
+
+/*
+ * Returns substep-stabilized defaults (v1.1) for multi-substep cloth & contact loops
+ * (memory_m=2, eta_down=0.02, max_step=min(0.05, 3.0 * dt_sub)). Prevents stale-curvature
+ * decay explosions across rapid substeps (e.g. 3x5, 5x3, 5x6) without artificial damping.
+ */
+LIMBA_API LimbaConfig limba_substep_config(float dt_sub);
 
 /*
  * Create a Limba optimizer context from CSR adjacency arrays.

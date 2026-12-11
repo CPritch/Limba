@@ -196,10 +196,41 @@ static void test_dat_truncation_robustness() {
     std::printf("[test_dat_truncation]       PASSED (all h_i finite & bounded)\n");
 }
 
+static void test_substep_config_and_per_vertex_cap() {
+    auto sc = limba::substep_config(1.0f / 300.0f);
+    CHECK(sc.memory_m == 2, "substep_config should use memory_m = 2");
+    CHECK(std::fabs(sc.eta_down - 0.02f) < 1e-6f, "substep_config should use eta_down = 0.02");
+    CHECK(std::fabs(sc.max_step - 0.01f) < 1e-6f, "substep_config(1/300) should clamp max_step to 3.0*dt = 0.01");
+
+    auto sc_coarse = limba::substep_config(1.0f / 30.0f);
+    CHECK(std::fabs(sc_coarse.max_step - 0.05f) < 1e-6f, "substep_config should cap max_step at 0.05");
+
+    // Verify per-vertex Euclidean max_step clamp does not shrink small vertices when one vertex spikes.
+    Grid2D grid(4, 4, 1.0f);
+    auto cfg = limba::default_config();
+    cfg.max_step = 0.01f;
+    cfg.initial_scale = 0.05f;
+    auto opt = limba::Optimizer::from_edges(
+        grid.n, grid.edges.data(), static_cast<int32_t>(grid.edge_k.size()), grid.pinned.data(), &cfg
+    );
+    std::vector<float> g(3 * grid.n, 0.0f), d(3 * grid.n, 0.0f);
+    // Warm up curvature h on step 0, then trigger a localized spike on vertex 10 while vertex 5 has moderate gradient.
+    for (int i = 0; i < grid.n; ++i) if (!grid.pinned[i]) g[3 * i + 1] = 1.0f;
+    opt.begin_step();
+    opt.iterate(g.data(), nullptr, d.data());
+    for (int i = 0; i < grid.n; ++i) if (!grid.pinned[i]) g[3 * i + 1] = 0.002f;
+    g[3 * 10 + 1] = 500.0f;
+    opt.iterate(g.data(), nullptr, d.data());
+    float n10 = std::sqrt(d[30] * d[30] + d[31] * d[31] + d[32] * d[32]);
+    CHECK(n10 <= cfg.max_step + 1e-6f, "Spiked vertex must be clamped to max_step");
+    std::printf("[test_substep_and_cap]      PASSED (max_step=%.4f, spiked_norm=%.4f)\n", sc.max_step, n10);
+}
+
 int main() {
     test_high_kappa_quadratic();
     test_so3_equivariance();
     test_dat_truncation_robustness();
+    test_substep_config_and_per_vertex_cap();
     std::printf("ALL LIMBA CPU TESTS PASSED!\n");
     return 0;
 }

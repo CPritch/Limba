@@ -18,6 +18,10 @@ inline Config default_config() noexcept {
     return limba_default_config();
 }
 
+inline Config substep_config(float dt_sub) noexcept {
+    return limba_substep_config(dt_sub);
+}
+
 class Optimizer {
 public:
     Optimizer() = default;
