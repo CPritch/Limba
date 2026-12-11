@@ -30,7 +30,7 @@ Every scene below runs **end-to-end in real time on GPU** (`< 16.67 ms/frame` at
 | ![Prestressed Saddle Membrane Canopy](assets/showcase/saddle_canopy.gif) | ![Origami Magic Ball](assets/showcase/magic_ball.gif) | ![Badminton Shuttlecock on String Bed](assets/showcase/shuttlecock.gif) |
 | *Rigid and volumetric spheres launching anticlastic waves across a 4-point tensile membrane.* | *Waterbomb origami tessellation morphing `2.7×` radially/axially with crisp `C8` symmetry.* | *Coupled impact: cork base, 16 blooming feathers, and `19×19` woven string-bed pocket.* |
 
-| Giant Stockinette Knit (`9.59 ms` · 104 FPS) | Borromean Trio (`16.20 ms` · 62 FPS) | The Rattleback (`11.92 ms` · 84 FPS) |
+| Giant Stockinette Knit (`10.95 ms` · 91 FPS) | Borromean Trio (`16.20 ms` · 62 FPS) | The Rattleback (`11.92 ms` · 84 FPS) |
 | :---: | :---: | :---: |
 | ![Giant Stockinette Knit Swatch](assets/showcase/giant_knit.gif) | ![Borromean Trio](assets/showcase/borromean_trio.gif) | ![The Rattleback](assets/showcase/rattleback.gif) |
 | *6 separate yarn courses (zero glue springs): fabric stretch emerges purely from yarn contact.* | *Three topologically interlocked elastomer rings squashing and rebounding without separating.* | *Asymmetric FEM celt spun the wrong way: wobbles, halts, and reverses spin direction.* |
