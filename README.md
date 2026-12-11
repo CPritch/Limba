@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/limba_hero_title.gif" alt="LIMBA — real-time implicit physics title banner" width="100%" />
+</p>
+
 # Limba
 
 **Lightweight Iterative Mesh-preconditioned BFGS Accelerator**
