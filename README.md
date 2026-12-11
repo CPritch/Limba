@@ -63,6 +63,22 @@ Both scenes run **Standard L-BFGS (`m=6`)** against **Limba (`m=6`)** on the exa
 
 ---
 
+## Known Limits & Failure Modes
+
+Limba is built for **real-time deformable assets** — not engineering FEA, rigid-body trusses, or collision detection. Knowing where a fast matrix-free solver breaks down helps you pick the right tool for each part of a scene:
+
+| Rigid Engineering Structures (`20 GPa` Steel) | Extreme Stiffness Contrast (`1,000,000:1`) |
+| :---: | :---: |
+| ![Rigid Steel Cantilever Failure](assets/limits/rigid_cantilever.gif) | ![Extreme Stiffness Contrast Failure](assets/limits/extreme_stiffness_ratio.gif) |
+| *Limba only passes information across immediate mesh neighbors each iteration, so very long, ultra-stiff engineering beams cannot stay rigid in 15 iterations — this `20 GPa` steel bar droops like rubber instead of holding within `4 mm`. Use rigid bodies or a direct solver for structural steel.* | *Limba handles `100:1–1,000:1` mixed materials well, but pushing a single mesh to `1,000,000:1` lets the stiffest elements drown out everything else — the supposedly rigid gold strap stretches over 50% under load. Split truly rigid hardware out as separate rigid bodies or kinematic pins.* |
+
+| Extreme Crushing Without Line Search | Fast Impacts Without External CCD |
+| :---: | :---: |
+| ![Extreme Hydraulic Crush Inversion](assets/limits/extreme_crush_inversion.gif) | ![Fast Projectile Tunneling Without CCD](assets/limits/fast_tunneling_no_ccd.gif) |
+| *To stay fast and predictable on GPU, Limba skips backtracking line searches and inversion barriers. Slamming a soft block past ~95% compression in one coarse step flips tetrahedra inside-out (`339` inverted), leaving a tangled collapse. Use substeps, strain limiting, or an IPC solver for extreme crushing.* | *Limba is a force optimizer, not a collision engine. When a fast object moves farther than the cloth's thickness in a single frame without Continuous Collision Detection (CCD), discrete penalties miss the crossing and the spheres phase straight through. Always pair Limba with external CCD for fast impacts.* |
+
+---
+
 ## Real-Time Frame Budget (60 FPS = 16.67 ms)
 
 Measured optimizer-only round-trip cost at **15 iterations/frame** (median of 5 runs on a 12-core desktop CPU and an NVIDIA RTX 4060):
