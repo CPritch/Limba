@@ -4,7 +4,12 @@
  * Copyright (c) 2026 Charles Pritchard (CPritch)
  *
  * Single bind-group (8 bindings: 1 uniform + 7 storage) compatible with WebGPU
- * minimum spec limits. Zero host-device synchronization during iterations.
+ * minimum spec limits. Zero host-device synchronization and zero atomics
+ * (bit-deterministic parallel workgroup reductions).
+ *
+ * Buffer sizes:
+ *   st_mem  : 128 + 79 * N floats (header 128 floats + 79 floats/vertex; init st_mem[3]=1/(1+w), h=1.0)
+ *   red_buf : 48 + 48 * ceil(N / 128) floats (zero-filled at init)
  *
  * Entry points:
  *   limba_begin_step          dispatch (1, 1, 1)
@@ -38,33 +43,13 @@ struct LimbaParams {
 @group(0) @binding(4) var<storage, read>       topo_data     : array<u32>;
 @group(0) @binding(5) var<storage, read>       vert_meta     : array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read_write> st_mem        : array<f32>;
-@group(0) @binding(7) var<storage, read_write> red_bits      : array<atomic<u32>>;
+@group(0) @binding(7) var<storage, read_write> red_buf       : array<f32>;
+
+const MAX_M    : u32 = 8u;
+const RED_SIZE : u32 = 48u;
+const ST_HDR   : u32 = 128u;
 
 var<workgroup> s_red : array<f32, 128>;
-
-fn atomicAddFloat(idx: u32, val: f32) {
-    if (val == 0.0) { return; }
-    var old_bits = atomicLoad(&red_bits[idx]);
-    loop {
-        let new_bits = bitcast<u32>(bitcast<f32>(old_bits) + val);
-        let res = atomicCompareExchangeWeak(&red_bits[idx], old_bits, new_bits);
-        if (res.exchanged) { break; }
-        old_bits = res.old_value;
-    }
-}
-
-fn atomicMaxNonNegFloat(idx: u32, val: f32) {
-    if (val <= 0.0) { return; }
-    atomicMax(&red_bits[idx], bitcast<u32>(val));
-}
-
-fn readRed(idx: u32) -> f32 {
-    return bitcast<f32>(atomicLoad(&red_bits[idx]));
-}
-
-fn writeRed(idx: u32, val: f32) {
-    atomicStore(&red_bits[idx], bitcast<u32>(val));
-}
 
 fn wgReduceSum(tid: u32, v: f32) -> f32 {
     s_red[tid] = v;
@@ -90,6 +75,38 @@ fn wgReduceMax(tid: u32, v: f32) -> f32 {
     return s_red[0];
 }
 
+fn ctaReduceSum(tid: u32, slot: u32, num_groups: u32, is_active: bool) -> f32 {
+    var sum: f32 = 0.0;
+    var comp: f32 = 0.0;
+    let row_base = RED_SIZE + slot * num_groups;
+    var b_base: u32 = 0u;
+    while (b_base < num_groups) {
+        let idx = b_base + tid;
+        if (is_active && idx < num_groups) {
+            let v = red_buf[row_base + idx] - comp;
+            let t = sum + v;
+            comp = (t - sum) - v;
+            sum = t;
+        }
+        b_base = b_base + 128u;
+    }
+    return wgReduceSum(tid, sum);
+}
+
+fn ctaReduceMax(tid: u32, slot: u32, num_groups: u32, is_active: bool) -> f32 {
+    var mx: f32 = 0.0;
+    let row_base = RED_SIZE + slot * num_groups;
+    var b_base: u32 = 0u;
+    while (b_base < num_groups) {
+        let idx = b_base + tid;
+        if (is_active && idx < num_groups) {
+            mx = max(mx, red_buf[row_base + idx]);
+        }
+        b_base = b_base + 128u;
+    }
+    return wgReduceMax(tid, mx);
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn limba_begin_step(@builtin(local_invocation_id) lid: vec3<u32>) {
     let tid = lid.x;
@@ -98,8 +115,8 @@ fn limba_begin_step(@builtin(local_invocation_id) lid: vec3<u32>) {
         st_mem[2] = 0.0;
         st_mem[4] = 0.0;
     }
-    if (tid < 36u) {
-        atomicStore(&red_bits[tid], 0u);
+    if (tid < RED_SIZE) {
+        red_buf[tid] = 0.0;
     }
 }
 
@@ -107,22 +124,25 @@ fn limba_begin_step(@builtin(local_invocation_id) lid: vec3<u32>) {
 fn limba_k1_prep_curv_reduce(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id)  lid: vec3<u32>,
+    @builtin(workgroup_id)         wgid: vec3<u32>,
 ) {
     let i = gid.x;
     let tid = lid.x;
+    let wg = wgid.x;
     let n = params.num_vertices;
+    let num_groups = (n + 127u) / 128u;
     let valid = (i < n);
-    let meta = select(vec4<f32>(0.0), vert_meta[min(i, n - 1u)], valid);
-    let free_v = valid && (meta.z > 0.5);
+    let vmeta = select(vec4<f32>(0.0), vert_meta[min(i, n - 1u)], valid);
+    let free_v = valid && (vmeta.z > 0.5);
 
-    let off_den2  = 96u + 2u * n;
-    let off_y2    = 96u + 3u * n;
-    let off_gmask = 96u + 4u * n;
-    let off_umask = 96u + 7u * n;
-    let off_ycur  = 96u + 10u * n;
-    let off_lastg = 96u + 13u * n;
-    let off_sbuf  = 96u + 31u * n;
-    let off_ybuf  = 96u + 49u * n;
+    let off_den2  = ST_HDR + 2u * n;
+    let off_y2    = ST_HDR + 3u * n;
+    let off_gmask = ST_HDR + 4u * n;
+    let off_umask = ST_HDR + 7u * n;
+    let off_ycur  = ST_HDR + 10u * n;
+    let off_lastg = ST_HDR + 13u * n;
+    let off_sbuf  = ST_HDR + 31u * n;
+    let off_ybuf  = ST_HDR + 55u * n;
 
     var g = vec3<f32>(0.0);
     if (free_v) {
@@ -138,8 +158,8 @@ fn limba_k1_prep_curv_reduce(
     let b_gn2  = wgReduceSum(tid, gn2);
     let b_gmax = wgReduceMax(tid, gn2);
     if (tid == 0u) {
-        atomicAddFloat(0u, b_gn2);
-        atomicMaxNonNegFloat(1u, b_gmax);
+        red_buf[RED_SIZE + 0u * num_groups + wg] = b_gn2;
+        red_buf[RED_SIZE + 1u * num_groups + wg] = b_gmax;
     }
 
     let has_prev = (st_mem[0] > 0.5);
@@ -186,7 +206,7 @@ fn limba_k1_prep_curv_reduce(
                     su2 = su2 + dot(nu, nu);
                 }
             }
-            let id = meta.x;
+            let id = vmeta.x;
             let strain2 = max(u2 - 2.0 * dot(u, s_sum) * id + su2 * id, 0.0);
             den2 = u2 + params.c_strain * strain2;
         }
@@ -202,17 +222,17 @@ fn limba_k1_prep_curv_reduce(
     let r_ug   = wgReduceSum(tid, ug);
     let r_den2 = wgReduceSum(tid, den2);
     if (tid == 0u && has_prev) {
-        atomicAddFloat(2u,  r_u2);
-        atomicAddFloat(3u,  r_y2);
-        atomicAddFloat(4u,  r_sy);
-        atomicAddFloat(5u,  r_den2);
-        atomicAddFloat(6u,  r_y2);
-        atomicAddFloat(34u, r_ug);
+        red_buf[RED_SIZE + 2u  * num_groups + wg] = r_u2;
+        red_buf[RED_SIZE + 3u  * num_groups + wg] = r_y2;
+        red_buf[RED_SIZE + 4u  * num_groups + wg] = r_sy;
+        red_buf[RED_SIZE + 5u  * num_groups + wg] = r_den2;
+        red_buf[RED_SIZE + 6u  * num_groups + wg] = r_y2;
+        red_buf[RED_SIZE + 42u * num_groups + wg] = r_ug;
     }
 
     let hist_len = select(0u, u32(st_mem[2]), has_prev);
     let stride = 3u * n;
-    for (var k: u32 = 0u; k < 6u; k = k + 1u) {
+    for (var k: u32 = 0u; k < MAX_M; k = k + 1u) {
         let active_k = (k < hist_len);
         let sl = select(0u, u32(st_mem[16u + k]), active_k);
         var d_sg: f32 = 0.0;
@@ -231,23 +251,65 @@ fn limba_k1_prep_curv_reduce(
         let b_sy = wgReduceSum(tid, d_sy);
         let b_uy = wgReduceSum(tid, d_uy);
         if (tid == 0u && active_k) {
-            atomicAddFloat(10u + sl, b_sg);
-            atomicAddFloat(16u + sl, b_sy);
-            atomicAddFloat(22u + sl, b_uy);
+            red_buf[RED_SIZE + (10u + sl) * num_groups + wg] = b_sg;
+            red_buf[RED_SIZE + (18u + sl) * num_groups + wg] = b_sy;
+            red_buf[RED_SIZE + (26u + sl) * num_groups + wg] = b_uy;
         }
     }
 }
 
-@compute @workgroup_size(1, 1, 1)
-fn limba_k2_scalar_loop1() {
-    let step_iter   = st_mem[0];
+@compute @workgroup_size(128, 1, 1)
+fn limba_k2_scalar_loop1(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let num_groups = (params.num_vertices + 127u) / 128u;
+    let step_iter = st_mem[0];
+    let has_prev = (step_iter > 0.5);
+    let hist_len_u = select(0u, u32(st_mem[2]), has_prev);
+
+    let r0 = ctaReduceSum(tid, 0u, num_groups, true);
+    let r1 = ctaReduceMax(tid, 1u, num_groups, true);
+    if (tid == 0u) {
+        red_buf[0] = r0;
+        red_buf[1] = r1;
+    }
+
+    let r2  = ctaReduceSum(tid, 2u,  num_groups, has_prev);
+    let r3  = ctaReduceSum(tid, 3u,  num_groups, has_prev);
+    let r4  = ctaReduceSum(tid, 4u,  num_groups, has_prev);
+    let r5  = ctaReduceSum(tid, 5u,  num_groups, has_prev);
+    let r6  = ctaReduceSum(tid, 6u,  num_groups, has_prev);
+    let r42 = ctaReduceSum(tid, 42u, num_groups, has_prev);
+    if (tid == 0u && has_prev) {
+        red_buf[2]  = r2;
+        red_buf[3]  = r3;
+        red_buf[4]  = r4;
+        red_buf[5]  = r5;
+        red_buf[6]  = r6;
+        red_buf[42] = r42;
+    }
+
+    for (var k: u32 = 0u; k < MAX_M; k = k + 1u) {
+        let active_k = has_prev && (k < hist_len_u);
+        let sl = select(0u, u32(st_mem[16u + k]), active_k);
+        let rsg = ctaReduceSum(tid, 10u + sl, num_groups, active_k);
+        let rsy = ctaReduceSum(tid, 18u + sl, num_groups, active_k);
+        let ruy = ctaReduceSum(tid, 26u + sl, num_groups, active_k);
+        if (tid == 0u && active_k) {
+            red_buf[10u + sl] = rsg;
+            red_buf[18u + sl] = rsy;
+            red_buf[26u + sl] = ruy;
+        }
+    }
+
+    if (tid != 0u) { return; }
+
     let has_h       = st_mem[1];
     var hist_len    = i32(st_mem[2]);
     let g_prev_norm = st_mem[4];
-    let mem_m       = i32(min(params.memory_m, 6u));
+    let mem_m       = i32(clamp(params.memory_m, 1u, MAX_M));
 
-    let g_norm = sqrt(max(readRed(0u), 0.0));
-    let g_vmax = sqrt(max(readRed(1u), 0.0));
+    let g_norm = sqrt(max(red_buf[0], 0.0));
+    let g_vmax = sqrt(max(red_buf[1], 0.0));
     st_mem[15] = g_norm;
 
     if (g_norm < 1e-20) {
@@ -277,14 +339,14 @@ fn limba_k2_scalar_loop1() {
     var write_slot: i32  = -1;
     var kink: f32        = 0.0;
     var update_curv: f32 = 0.0;
-    for (var sl: u32 = 0u; sl < 6u; sl = sl + 1u) { st_mem[34u + sl] = 0.0; }
+    for (var sl: u32 = 0u; sl < MAX_M; sl = sl + 1u) { st_mem[40u + sl] = 0.0; }
 
-    if (step_iter > 0.5) {
-        let u_norm   = sqrt(max(readRed(2u), 0.0));
-        let y_norm   = sqrt(max(readRed(3u), 0.0));
-        let sy       = readRed(4u);
-        let sum_den2 = readRed(5u);
-        let sum_y2   = readRed(6u);
+    if (has_prev) {
+        let u_norm   = sqrt(max(red_buf[2], 0.0));
+        let y_norm   = sqrt(max(red_buf[3], 0.0));
+        let sy       = red_buf[4];
+        let sum_den2 = red_buf[5];
+        let sum_y2   = red_buf[6];
 
         if (u_norm > 1e-20) {
             update_curv = 1.0;
@@ -313,15 +375,15 @@ fn limba_k2_scalar_loop1() {
                 }
                 write_slot = new_slot;
                 let ns = u32(new_slot);
-                st_mem[22u + ns] = 1.0 / (sy + params.lm_damp * un_yn + 1e-12);
-                st_mem[28u + ns] = sy;
-                writeRed(10u + ns, readRed(34u));
+                st_mem[24u + ns] = 1.0 / (sy + params.lm_damp * un_yn + 1e-12);
+                st_mem[32u + ns] = sy;
+                red_buf[10u + ns] = red_buf[42];
 
-                st_mem[48u + ns * 6u + ns] = sy;
+                st_mem[64u + ns * MAX_M + ns] = sy;
                 for (var k: i32 = 0; k < hist_len - 1; k = k + 1) {
                     let os = u32(st_mem[u32(16 + k)]);
-                    st_mem[48u + os * 6u + ns] = readRed(16u + os);
-                    st_mem[48u + ns * 6u + os] = readRed(22u + os);
+                    st_mem[64u + os * MAX_M + ns] = red_buf[18u + os];
+                    st_mem[64u + ns * MAX_M + os] = red_buf[26u + os];
                 }
             } else {
                 hist_len = 0;
@@ -337,18 +399,18 @@ fn limba_k2_scalar_loop1() {
 
     for (var i: i32 = hist_len - 1; i >= 0; i = i - 1) {
         let si = u32(st_mem[u32(16 + i)]);
-        var sq = readRed(10u + si);
+        var sq = red_buf[10u + si];
         for (var j: i32 = i + 1; j < hist_len; j = j + 1) {
             let sj = u32(st_mem[u32(16 + j)]);
-            sq = sq - st_mem[34u + sj] * st_mem[48u + si * 6u + sj];
+            sq = sq - st_mem[40u + sj] * st_mem[64u + si * MAX_M + sj];
         }
-        st_mem[34u + si] = st_mem[22u + si] * sq;
+        st_mem[40u + si] = st_mem[24u + si] * sq;
     }
 
-    atomicStore(&red_bits[7], 0u);
-    atomicStore(&red_bits[8], 0u);
-    atomicStore(&red_bits[9], 0u);
-    for (var sl: u32 = 0u; sl < 6u; sl = sl + 1u) { atomicStore(&red_bits[28u + sl], 0u); }
+    red_buf[7] = 0.0;
+    red_buf[8] = 0.0;
+    red_buf[9] = 0.0;
+    for (var sl: u32 = 0u; sl < MAX_M; sl = sl + 1u) { red_buf[34u + sl] = 0.0; }
 }
 
 @compute @workgroup_size(128, 1, 1)
@@ -358,22 +420,22 @@ fn limba_k3_curv_whiten(@builtin(global_invocation_id) gid: vec3<u32>) {
     let n = params.num_vertices;
     if (i >= n) { return; }
 
-    let meta = vert_meta[i];
-    let free_v = (meta.z > 0.5);
+    let vmeta = vert_meta[i];
+    let free_v = (vmeta.z > 0.5);
 
-    let off_h      = 96u;
-    let off_ish    = 96u + n;
-    let off_den2   = 96u + 2u * n;
-    let off_y2     = 96u + 3u * n;
-    let off_gmask  = 96u + 4u * n;
-    let off_umask  = 96u + 7u * n;
-    let off_ycur   = 96u + 10u * n;
-    let off_wq     = 96u + 16u * n;
-    let off_qself  = 96u + 19u * n;
-    let off_wyl    = 96u + 22u * n;
-    let off_ylself = 96u + 25u * n;
-    let off_sbuf   = 96u + 31u * n;
-    let off_ybuf   = 96u + 49u * n;
+    let off_h      = ST_HDR;
+    let off_ish    = ST_HDR + n;
+    let off_den2   = ST_HDR + 2u * n;
+    let off_y2     = ST_HDR + 3u * n;
+    let off_gmask  = ST_HDR + 4u * n;
+    let off_umask  = ST_HDR + 7u * n;
+    let off_ycur   = ST_HDR + 10u * n;
+    let off_wq     = ST_HDR + 16u * n;
+    let off_qself  = ST_HDR + 19u * n;
+    let off_wyl    = ST_HDR + 22u * n;
+    let off_ylself = ST_HDR + 25u * n;
+    let off_sbuf   = ST_HDR + 31u * n;
+    let off_ybuf   = ST_HDR + 55u * n;
 
     var hi = st_mem[off_h + i];
     if (st_mem[13] > 0.5) {
@@ -413,12 +475,12 @@ fn limba_k3_curv_whiten(@builtin(global_invocation_id) gid: vec3<u32>) {
     let hist_len = i32(st_mem[2]);
     for (var k: i32 = 0; k < hist_len; k = k + 1) {
         let sl = u32(st_mem[u32(16 + k)]);
-        let ak = st_mem[34u + sl];
+        let ak = st_mem[40u + sl];
         let yo = off_ybuf + sl * stride + 3u * i;
         q = q - ak * vec3<f32>(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
     }
 
-    let isd = meta.y;
+    let isd = vmeta.y;
     let qs = q * ish;
     let wq = qs * isd;
     st_mem[off_qself + 3u * i]      = qs.x;
@@ -447,21 +509,24 @@ fn limba_k3_curv_whiten(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn limba_k4_neumann_reduce(
     @builtin(global_invocation_id) gid: vec3<u32>,
     @builtin(local_invocation_id)  lid: vec3<u32>,
+    @builtin(workgroup_id)         wgid: vec3<u32>,
 ) {
     let active_step = (st_mem[8] <= 0.5);
     let i = gid.x;
     let tid = lid.x;
+    let wg = wgid.x;
     let n = params.num_vertices;
+    let num_groups = (n + 127u) / 128u;
     let valid = active_step && (i < n);
 
-    let off_ish    = 96u + n;
-    let off_gmask  = 96u + 4u * n;
-    let off_wq     = 96u + 16u * n;
-    let off_qself  = 96u + 19u * n;
-    let off_wyl    = 96u + 22u * n;
-    let off_ylself = 96u + 25u * n;
-    let off_r0     = 96u + 28u * n;
-    let off_ybuf   = 96u + 49u * n;
+    let off_ish    = ST_HDR + n;
+    let off_gmask  = ST_HDR + 4u * n;
+    let off_wq     = ST_HDR + 16u * n;
+    let off_qself  = ST_HDR + 19u * n;
+    let off_wyl    = ST_HDR + 22u * n;
+    let off_ylself = ST_HDR + 25u * n;
+    let off_r0     = ST_HDR + 28u * n;
+    let off_ybuf   = ST_HDR + 55u * n;
 
     let hist_len = select(0u, u32(st_mem[2]), active_step);
     let last_sl  = select(-1, i32(st_mem[11]), active_step);
@@ -503,7 +568,9 @@ fn limba_k4_neumann_reduce(
         gr = dot(g, r0);
     }
     let b_gr = wgReduceSum(tid, gr);
-    if (tid == 0u && active_step) { atomicAddFloat(7u, b_gr); }
+    if (tid == 0u && active_step) {
+        red_buf[RED_SIZE + 7u * num_groups + wg] = b_gr;
+    }
 
     let stride = 3u * n;
     var yhy: f32 = 0.0;
@@ -513,9 +580,11 @@ fn limba_k4_neumann_reduce(
         yhy = dot(yl, hy);
     }
     let b_yhy = wgReduceSum(tid, yhy);
-    if (tid == 0u && active_step && last_sl >= 0) { atomicAddFloat(8u, b_yhy); }
+    if (tid == 0u && active_step && last_sl >= 0) {
+        red_buf[RED_SIZE + 8u * num_groups + wg] = b_yhy;
+    }
 
-    for (var k: u32 = 0u; k < 6u; k = k + 1u) {
+    for (var k: u32 = 0u; k < MAX_M; k = k + 1u) {
         let active_k = (k < hist_len);
         let sl = select(0u, u32(st_mem[16u + k]), active_k);
         var yr: f32 = 0.0;
@@ -525,14 +594,40 @@ fn limba_k4_neumann_reduce(
             yr = dot(yk, r0);
         }
         let b_yr = wgReduceSum(tid, yr);
-        if (tid == 0u && active_k) { atomicAddFloat(28u + sl, b_yr); }
+        if (tid == 0u && active_k) {
+            red_buf[RED_SIZE + (34u + sl) * num_groups + wg] = b_yr;
+        }
     }
 }
 
-@compute @workgroup_size(1, 1, 1)
-fn limba_k5_scalar_loop2() {
-    if (st_mem[8] > 0.5) {
-        for (var i: u32 = 0u; i < 36u; i = i + 1u) { atomicStore(&red_bits[i], 0u); }
+@compute @workgroup_size(128, 1, 1)
+fn limba_k5_scalar_loop2(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let tid = lid.x;
+    let num_groups = (params.num_vertices + 127u) / 128u;
+    let active_step = (st_mem[8] <= 0.5);
+    let hist_len_u = select(0u, u32(st_mem[2]), active_step);
+    let last_sl_r  = select(-1, i32(st_mem[11]), active_step);
+
+    let r7 = ctaReduceSum(tid, 7u, num_groups, active_step);
+    let r8 = ctaReduceSum(tid, 8u, num_groups, active_step && (last_sl_r >= 0));
+    if (tid == 0u && active_step) {
+        red_buf[7] = r7;
+        if (last_sl_r >= 0) { red_buf[8] = r8; }
+    }
+
+    for (var k: u32 = 0u; k < MAX_M; k = k + 1u) {
+        let active_k = active_step && (k < hist_len_u);
+        let sl = select(0u, u32(st_mem[16u + k]), active_k);
+        let ryr = ctaReduceSum(tid, 34u + sl, num_groups, active_k);
+        if (tid == 0u && active_k) {
+            red_buf[34u + sl] = ryr;
+        }
+    }
+
+    if (tid != 0u) { return; }
+
+    if (!active_step) {
+        for (var i: u32 = 0u; i < RED_SIZE; i = i + 1u) { red_buf[i] = 0.0; }
         return;
     }
     if (st_mem[13] > 0.5) { st_mem[1] = 1.0; }
@@ -544,7 +639,7 @@ fn limba_k5_scalar_loop2() {
 
     if (hist_len > 0) {
         let last_sl = u32(st_mem[11]);
-        gamma = clamp(st_mem[28u + last_sl] / max(readRed(8u), 1e-20), 0.15, 2.5);
+        gamma = clamp(st_mem[32u + last_sl] / max(red_buf[8], 1e-20), 0.15, 2.5);
         gain  = 0.7 * gain + 0.3 * gamma;
         st_mem[3] = gain;
     } else {
@@ -552,21 +647,21 @@ fn limba_k5_scalar_loop2() {
     }
     st_mem[10] = gamma;
 
-    for (var sl: u32 = 0u; sl < 6u; sl = sl + 1u) { st_mem[40u + sl] = 0.0; }
+    for (var sl: u32 = 0u; sl < MAX_M; sl = sl + 1u) { st_mem[48u + sl] = 0.0; }
     for (var i: i32 = 0; i < hist_len; i = i + 1) {
         let si = u32(st_mem[u32(16 + i)]);
-        var yr = gamma * readRed(28u + si);
+        var yr = gamma * red_buf[34u + si];
         for (var j: i32 = 0; j < i; j = j + 1) {
             let sj = u32(st_mem[u32(16 + j)]);
-            yr = yr + st_mem[40u + sj] * st_mem[48u + sj * 6u + si];
+            yr = yr + st_mem[48u + sj] * st_mem[64u + sj * MAX_M + si];
         }
-        st_mem[40u + si] = st_mem[34u + si] - st_mem[22u + si] * yr;
+        st_mem[48u + si] = st_mem[40u + si] - st_mem[24u + si] * yr;
     }
 
-    var g_dot_r = gamma * readRed(7u);
+    var g_dot_r = gamma * red_buf[7];
     for (var k: i32 = 0; k < hist_len; k = k + 1) {
         let sk = u32(st_mem[u32(16 + k)]);
-        g_dot_r = g_dot_r + st_mem[40u + sk] * readRed(10u + sk);
+        g_dot_r = g_dot_r + st_mem[48u + sk] * red_buf[10u + sk];
     }
     if (g_dot_r <= 0.0) {
         st_mem[12] = 1.0;
@@ -577,7 +672,7 @@ fn limba_k5_scalar_loop2() {
 
     st_mem[0] = st_mem[0] + 1.0;
     st_mem[4] = st_mem[15];
-    for (var i: u32 = 0u; i < 36u; i = i + 1u) { atomicStore(&red_bits[i], 0u); }
+    for (var i: u32 = 0u; i < RED_SIZE; i = i + 1u) { red_buf[i] = 0.0; }
 }
 
 @compute @workgroup_size(128, 1, 1)
@@ -587,11 +682,11 @@ fn limba_k6_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= n) { return; }
 
     let free_v = (vert_meta[i].z > 0.5);
-    let off_ish   = 96u + n;
-    let off_gmask = 96u + 4u * n;
-    let off_lastg = 96u + 13u * n;
-    let off_r0    = 96u + 28u * n;
-    let off_sbuf  = 96u + 31u * n;
+    let off_ish   = ST_HDR + n;
+    let off_gmask = ST_HDR + 4u * n;
+    let off_lastg = ST_HDR + 13u * n;
+    let off_r0    = ST_HDR + 28u * n;
+    let off_sbuf  = ST_HDR + 31u * n;
 
     let g = vec3<f32>(st_mem[off_gmask + 3u * i], st_mem[off_gmask + 3u * i + 1u], st_mem[off_gmask + 3u * i + 2u]);
     var u = vec3<f32>(0.0);
@@ -610,7 +705,7 @@ fn limba_k6_finish(@builtin(global_invocation_id) gid: vec3<u32>) {
         let stride = 3u * n;
         for (var k: i32 = 0; k < hist_len; k = k + 1) {
             let sl = u32(st_mem[u32(16 + k)]);
-            let nc = -st_mem[40u + sl];
+            let nc = -st_mem[48u + sl];
             let so = off_sbuf + sl * stride + 3u * i;
             u = u + nc * vec3<f32>(st_mem[so], st_mem[so + 1u], st_mem[so + 2u]);
         }

@@ -10,19 +10,19 @@ Every kernel uses the same 8 bindings (1 uniform buffer + 7 storage buffers), fi
 |---:|---|---|---|
 | `0` | Uniform (`b0`) | `LimbaParams` (48 bytes, std140) | `48 B` |
 | `1` | RO Storage (`t0`) | `grad_in`: energy gradient `g` (`xyz` packed) | `3 * N * 4 B` |
-| `2` | RO Storage (`t1`) | `prev_delta_in`: actual previous displacement `u` (or alias `delta_out` if unconstrained) | `3 * N * 4 B` |
+| `2` | RO Storage (`t1`) | `prev_delta_in`: actual previous displacement `u` (copy from `delta_out` if unconstrained; keep distinct from `delta_out` for WebGPU read/write aliasing rules) | `3 * N * 4 B` |
 | `3` | RW Storage (`u0`) | `delta_out`: Limba step `p` | `3 * N * 4 B` |
 | `4` | RO Storage (`t2`) | `topo_data`: CSR `row_ptr[0..N]` followed by `neighbors[0..E-1]` (`uint32`) | `(N + 1 + E) * 4 B` |
 | `5` | RO Storage (`t3`) | `vert_meta`: `vec4(inv_deg_self, inv_sqrt_off_deg, is_free, 0.0)` per vertex | `N * 16 B` |
-| `6` | RW Storage (`u1`) | `st_mem`: persistent state + scratch (`96 + 67 * N` floats ≈ `268 B/vertex`) | `(96 + 67 * N) * 4 B` |
-| `7` | RW Storage (`u2`) | `red_bits`: atomic `uint32[36]` IEEE-754 float reduction scratch (portable CAS atomics; no `VK_EXT_shader_atomic_float` required) | `36 * 4 B` |
+| `6` | RW Storage (`u1`) | `st_mem`: persistent state + scratch (`128 + 79 * N` floats, `316 B/vertex`, supports `memory_m` up to `8`) | `(128 + 79 * N) * 4 B` |
+| `7` | RW Storage (`u2`) | `red_buf`: `float[48 + 48 * ceil(N / 128)]` deterministic per-workgroup reduction scratch (zero atomics) | `(48 + 48 * groups) * 4 B` |
 
 ## Initialization
 
 At mesh creation (or `reset_all`):
-1. Zero-fill `st_mem` and `red_bits`.
+1. Zero-fill `st_mem` and `red_buf`.
 2. Set `st_mem[3] = 1.0 / (1.0 + neumann_w)` (initial gain EMA).
-3. Fill `st_mem[96 .. 96 + N - 1] = 1.0` (initial curvature `h_i`).
+3. Fill `st_mem[128 .. 128 + N - 1] = 1.0` (initial curvature `h_i`).
 
 ## Per-Timestep Dispatch Sequence
 

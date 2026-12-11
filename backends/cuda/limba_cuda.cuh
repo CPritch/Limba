@@ -20,9 +20,11 @@ extern "C" {
 typedef struct LimbaCudaContext LimbaCudaContext;
 
 /*
- * Create a GPU Limba context from host CSR adjacency arrays (self-loops & duplicates stripped).
+ * Create a GPU Limba context from host CSR adjacency arrays (validated, symmetrized,
+ * self-loops & duplicates stripped).
  * - pinned_mask_host: optional [num_vertices] host array (NULL = all free)
  * - cfg: optional config pointer (NULL = limba_default_config())
+ * Returns NULL on invalid input or GPU/host allocation failure.
  */
 LimbaCudaContext* limba_cuda_create_from_csr(
     int32_t            num_vertices,
@@ -34,7 +36,27 @@ LimbaCudaContext* limba_cuda_create_from_csr(
 
 void limba_cuda_destroy(LimbaCudaContext* ctx);
 
-/* Reset all curvature and history state on stream. */
+/*
+ * Update pinned vertex mask dynamically from host memory (NULL = all free).
+ * Clears L-BFGS history and per-step state on stream.
+ */
+void limba_cuda_set_pinned(
+    LimbaCudaContext* ctx,
+    const uint8_t*    pinned_mask_host,
+    cudaStream_t      stream
+);
+
+/*
+ * Update optimizer config dynamically (sanitized to valid bounds; NULL = defaults).
+ * Clears L-BFGS history on stream if memory_m shrinks below current history length.
+ */
+void limba_cuda_set_config(
+    LimbaCudaContext*  ctx,
+    const LimbaConfig* cfg,
+    cudaStream_t       stream
+);
+
+/* Reset all curvature and history state on stream (CUDA-Graph capturable). */
 void limba_cuda_reset_all(LimbaCudaContext* ctx, cudaStream_t stream);
 
 /* Call once per simulation timestep (CUDA-Graph capturable, zero host syncs). */

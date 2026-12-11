@@ -179,8 +179,108 @@ def test_substep_config_and_determinism():
     print("[Triton Determinism 32x32] 3 runs bit-exact (max_diff=0.0) + for_substep PASSED!")
 
 
+def test_memory_m8_safety_and_aliasing():
+    """Verify memory_m=8 parity, config sanitization, non-aliasing iterate(), CSR checks, set_pinned/set_config, and 100K determinism."""
+    device = torch.device("cuda")
+    n, row_ptr, neighbors, pinned, H, x0 = build_grid_problem(12, 12, device=device)
+
+    # 1. Config sanitization (A18)
+    bad = LimbaConfig(memory_m=99, neumann_w=5.0, eta_up=-1.0, eta_down=2.0, kink_thresh=0.5, initial_scale=-1.0)
+    san = bad.sanitized()
+    assert san.memory_m == 8 and san.neumann_w == 0.99 and san.eta_up == 0.0 and san.eta_down == 1.0
+    assert san.kink_thresh == 2.0 and san.initial_scale == 1e-4
+
+    # 2. Invalid CSR must raise ValueError (A23)
+    for bad_rp, bad_nb in [
+        (torch.tensor([1, 2, 2], device=device), torch.tensor([1, 0], device=device)),
+        (torch.tensor([0, 2, 1], device=device), torch.tensor([1, 0], device=device)),
+        (torch.tensor([0, 5, 5], device=device), torch.tensor([1, 0], device=device)),
+    ]:
+        raised = False
+        try:
+            LimbaTriton(2, bad_rp, bad_nb)
+        except ValueError:
+            raised = True
+        assert raised, "Invalid CSR must raise ValueError"
+
+    # 3. Asymmetric (upper-triangular) CSR auto-symmetrizes identically + memory_m=8 parity vs Torch + set_pinned/set_config (A18, A22, A23)
+    rp_list = row_ptr.cpu().tolist()
+    nb_list = neighbors.cpu().tolist()
+    arp = [0]
+    anb = []
+    for i in range(n):
+        for j in nb_list[rp_list[i]:rp_list[i + 1]]:
+            if j > i:
+                anb.append(j)
+        arp.append(len(anb))
+    arp_t = torch.tensor(arp, dtype=torch.int64, device=device)
+    anb_t = torch.tensor(anb, dtype=torch.int64, device=device)
+
+    cfg8 = LimbaConfig(memory_m=8, max_step=1.0)
+    opt_torch = LimbaTorch(n, row_ptr, neighbors, pinned, cfg8)
+    opt_triton = LimbaTriton(n, arp_t, anb_t, pinned, cfg8)
+
+    # Verify non-aliasing iterate() when out=None (A20)
+    opt_triton.begin_step()
+    d_first = opt_triton.iterate(H @ x0)
+    d_first_snap = d_first.clone()
+    d_second = opt_triton.iterate(H @ (x0 + d_first))
+    assert torch.equal(d_first, d_first_snap), "iterate(g) with out=None must not be overwritten by next call"
+    assert not torch.equal(d_first, d_second), "successive iterations should differ"
+
+    opt_triton.reset_all()
+    opt_torch.begin_step()
+    opt_triton.begin_step()
+    x_t, x_k = x0.clone(), x0.clone()
+    for it in range(20):
+        if it == 12:
+            new_pin = pinned.clone()
+            new_pin[-1] = True
+            opt_torch.set_pinned(new_pin)
+            opt_triton.set_pinned(new_pin)
+            assert len(opt_torch.s_hist) == 0 and int(opt_triton.st[2].item()) == 0
+            cfg3 = LimbaConfig(memory_m=3, max_step=1.0)
+            opt_torch.set_config(cfg3)
+            opt_triton.set_config(cfg3)
+        x_t = x_t + opt_torch.iterate(H @ x_t)
+        x_k = x_k + opt_triton.iterate(H @ x_k)
+    rel = (x_t - x_k).norm().item() / (x_t.norm().item() + 1e-12)
+    assert rel < 1e-4, f"m=8 + asym CSR + set_pinned/set_config parity failed: rel={rel}"
+
+    # 4. Large-mesh (100,489 verts = 786 blocks) bit-exact determinism (A13)
+    side = 317
+    ln = side * side
+    idx = torch.arange(ln, device=device, dtype=torch.int64)
+    r, c = idx // side, idx % side
+    srcs, dsts = [idx], [idx]
+    for dr, dc in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        nr, nc = r + dr, c + dc
+        m = (nr >= 0) & (nr < side) & (nc >= 0) & (nc < side)
+        srcs.append(idx[m]); dsts.append(nr[m] * side + nc[m])
+    src, dst = torch.cat(srcs), torch.cat(dsts)
+    order = dst.argsort(stable=True)
+    lnb = src[order]
+    counts = torch.bincount(dst, minlength=ln)
+    lrp = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+    lpin = torch.zeros(ln, dtype=torch.bool, device=device)
+    lpin[:side] = True
+    torch.manual_seed(17)
+    lg = torch.randn(ln, 3, device=device) * 0.1
+    outs = []
+    for _ in range(2):
+        lopt = LimbaTriton(ln, lrp, lnb, lpin, LimbaConfig())
+        lopt.begin_step()
+        out_buf = torch.empty_like(lg)
+        for _it in range(10):
+            lopt.iterate(lg, out=out_buf)
+        outs.append(out_buf)
+    assert torch.equal(outs[0], outs[1]), "Large-mesh 100K Triton output must be bit-exact deterministic"
+    print(f"[Triton m=8 + safety + 100K det] rel_err={rel:.3e}, 100K max_diff=0.0 PASSED!")
+
+
 if __name__ == "__main__":
     test_triton_vs_torch_parity()
     test_cuda_graph_capture()
     test_substep_config_and_determinism()
+    test_memory_m8_safety_and_aliasing()
     print("ALL TRITON GPU TESTS PASSED!")

@@ -11,6 +11,8 @@ cmake-build-*/
 *.ptx
 __pycache__/
 *.pyc
+*.egg-info/
+dist/
 .pytest_cache/
 .venv/
 .warp_cache/

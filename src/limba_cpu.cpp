@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #ifdef LIMBA_USE_OPENMP
@@ -37,15 +38,16 @@ inline LimbaConfig sanitize_config(const LimbaConfig* in_cfg) noexcept {
     LimbaConfig c = in_cfg ? *in_cfg : limba_default_config();
     if (c.memory_m < 1) c.memory_m = 1;
     if (c.memory_m > LIMBA_MAX_M) c.memory_m = LIMBA_MAX_M;
-    c.neumann_w = clampf(c.neumann_w, 0.0f, 0.99f);
-    if (c.c_strain < 0.0f) c.c_strain = 0.0f;
-    if (c.lm_damp < 0.0f) c.lm_damp = 0.0f;
-    c.eta_up = clampf(c.eta_up, 0.0f, 1.0f);
-    c.eta_down = clampf(c.eta_down, 0.0f, 1.0f);
-    if (c.spike_snap < 0.0f) c.spike_snap = 0.0f;
-    if (c.cos_min < 0.0f) c.cos_min = 0.0f;
-    if (c.kink_thresh <= 1.0f) c.kink_thresh = 2.0f;
-    if (c.initial_scale <= 0.0f) c.initial_scale = 1e-4f;
+    c.neumann_w = std::isfinite(c.neumann_w) ? clampf(c.neumann_w, 0.0f, 0.99f) : 0.75f;
+    if (!std::isfinite(c.c_strain) || c.c_strain < 0.0f) c.c_strain = 0.0f;
+    if (!std::isfinite(c.lm_damp) || c.lm_damp < 0.0f) c.lm_damp = 0.0f;
+    c.eta_up = std::isfinite(c.eta_up) ? clampf(c.eta_up, 0.0f, 1.0f) : 0.55f;
+    c.eta_down = std::isfinite(c.eta_down) ? clampf(c.eta_down, 0.0f, 1.0f) : 0.35f;
+    if (!std::isfinite(c.spike_snap) || c.spike_snap < 0.0f) c.spike_snap = 0.0f;
+    if (!std::isfinite(c.cos_min) || c.cos_min < 0.0f) c.cos_min = 0.0f;
+    if (!std::isfinite(c.kink_thresh) || c.kink_thresh <= 1.0f) c.kink_thresh = 2.0f;
+    if (!std::isfinite(c.max_step) || c.max_step < 0.0f) c.max_step = 0.0f;
+    if (!std::isfinite(c.initial_scale) || c.initial_scale <= 0.0f) c.initial_scale = 1e-4f;
     return c;
 }
 
@@ -318,72 +320,92 @@ LimbaContext* limba_create_from_csr(
     const uint8_t*     pinned_mask,
     const LimbaConfig* cfg
 ) {
-    if (num_vertices <= 0 || !row_ptr || (!neighbors && row_ptr[num_vertices] > 0)) {
+    if (num_vertices <= 0 || !row_ptr) {
+        return nullptr;
+    }
+    if (row_ptr[0] != 0) {
+        return nullptr;
+    }
+    for (int32_t i = 0; i < num_vertices; ++i) {
+        if (row_ptr[i] < 0 || row_ptr[i + 1] < row_ptr[i]) {
+            return nullptr;
+        }
+    }
+    const int32_t nnz = row_ptr[num_vertices];
+    if (nnz > 0 && !neighbors) {
         return nullptr;
     }
 
-    auto* ctx = new LimbaContext();
-    ctx->n = num_vertices;
-    ctx->cfg = sanitize_config(cfg);
+    try {
+        auto ctx = std::make_unique<LimbaContext>();
+        ctx->n = num_vertices;
+        ctx->cfg = sanitize_config(cfg);
 
-    /* Strip self-loops and deduplicate off-diagonal adjacency cleanly. */
-    ctx->row_ptr.resize(static_cast<size_t>(num_vertices) + 1u, 0);
-    std::vector<int32_t> tmp;
-    ctx->neighbors.reserve(static_cast<size_t>(row_ptr[num_vertices]));
-    for (int32_t i = 0; i < num_vertices; ++i) {
-        tmp.clear();
-        const int32_t beg = row_ptr[i];
-        const int32_t end = row_ptr[i + 1];
-        for (int32_t e = beg; e < end; ++e) {
-            const int32_t j = neighbors[e];
-            if (j >= 0 && j < num_vertices && j != i) {
-                tmp.push_back(j);
+        /* Symmetrize, strip self-loops, and deduplicate off-diagonal adjacency so H_0 is always SPD. */
+        std::vector<std::vector<int32_t>> adj(static_cast<size_t>(num_vertices));
+        for (int32_t i = 0; i < num_vertices; ++i) {
+            const int32_t beg = row_ptr[i];
+            const int32_t end = row_ptr[i + 1];
+            for (int32_t e = beg; e < end; ++e) {
+                const int32_t j = neighbors[e];
+                if (j >= 0 && j < num_vertices && j != i) {
+                    adj[static_cast<size_t>(i)].push_back(j);
+                    adj[static_cast<size_t>(j)].push_back(i);
+                }
             }
         }
-        std::sort(tmp.begin(), tmp.end());
-        tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
-        ctx->neighbors.insert(ctx->neighbors.end(), tmp.begin(), tmp.end());
-        ctx->row_ptr[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(ctx->neighbors.size());
-    }
 
-    ctx->inv_deg_self.resize(static_cast<size_t>(num_vertices));
-    ctx->inv_sqrt_off_deg.resize(static_cast<size_t>(num_vertices));
-    for (int32_t i = 0; i < num_vertices; ++i) {
-        const int32_t off_deg = ctx->row_ptr[static_cast<size_t>(i) + 1u] - ctx->row_ptr[static_cast<size_t>(i)];
-        ctx->inv_deg_self[static_cast<size_t>(i)] = 1.0f / static_cast<float>(off_deg + 1);
-        ctx->inv_sqrt_off_deg[static_cast<size_t>(i)] = (off_deg > 0) ? (1.0f / std::sqrt(static_cast<float>(off_deg))) : 0.0f;
-    }
-
-    ctx->pinned.assign(static_cast<size_t>(num_vertices), 0);
-    if (pinned_mask) {
+        ctx->row_ptr.resize(static_cast<size_t>(num_vertices) + 1u, 0);
+        ctx->neighbors.reserve(static_cast<size_t>(nnz));
         for (int32_t i = 0; i < num_vertices; ++i) {
-            ctx->pinned[static_cast<size_t>(i)] = pinned_mask[i] ? 1 : 0;
+            auto& row = adj[static_cast<size_t>(i)];
+            std::sort(row.begin(), row.end());
+            row.erase(std::unique(row.begin(), row.end()), row.end());
+            ctx->neighbors.insert(ctx->neighbors.end(), row.begin(), row.end());
+            ctx->row_ptr[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(ctx->neighbors.size());
         }
+
+        ctx->inv_deg_self.resize(static_cast<size_t>(num_vertices));
+        ctx->inv_sqrt_off_deg.resize(static_cast<size_t>(num_vertices));
+        for (int32_t i = 0; i < num_vertices; ++i) {
+            const int32_t off_deg = ctx->row_ptr[static_cast<size_t>(i) + 1u] - ctx->row_ptr[static_cast<size_t>(i)];
+            ctx->inv_deg_self[static_cast<size_t>(i)] = 1.0f / static_cast<float>(off_deg + 1);
+            ctx->inv_sqrt_off_deg[static_cast<size_t>(i)] = (off_deg > 0) ? (1.0f / std::sqrt(static_cast<float>(off_deg))) : 0.0f;
+        }
+
+        ctx->pinned.assign(static_cast<size_t>(num_vertices), 0);
+        if (pinned_mask) {
+            for (int32_t i = 0; i < num_vertices; ++i) {
+                ctx->pinned[static_cast<size_t>(i)] = pinned_mask[i] ? 1 : 0;
+            }
+        }
+
+        const size_t n1 = static_cast<size_t>(num_vertices);
+        const size_t n3 = 3u * n1;
+        ctx->h.assign(n1, 1.0f);
+        ctx->inv_sqrt_h.assign(n1, 1.0f);
+        ctx->u2_tmp.assign(n1, 0.0f);
+        ctx->y2_tmp.assign(n1, 0.0f);
+        ctx->denom2_tmp.assign(n1, 0.0f);
+
+        ctx->s_buf.assign(static_cast<size_t>(LIMBA_MAX_M) * n3, 0.0f);
+        ctx->y_buf.assign(static_cast<size_t>(LIMBA_MAX_M) * n3, 0.0f);
+
+        ctx->g_masked.assign(n3, 0.0f);
+        ctx->u_masked.assign(n3, 0.0f);
+        ctx->y_cur.assign(n3, 0.0f);
+        ctx->last_grad.assign(n3, 0.0f);
+        ctx->last_prop.assign(n3, 0.0f);
+        ctx->q_tmp.assign(n3, 0.0f);
+        ctx->whiten_tmp.assign(n3, 0.0f);
+        ctx->r0_tmp.assign(n3, 0.0f);
+        ctx->hy_tmp.assign(n3, 0.0f);
+
+        limba_reset_all(ctx.get());
+        return ctx.release();
+    } catch (...) {
+        return nullptr;
     }
-
-    const size_t n1 = static_cast<size_t>(num_vertices);
-    const size_t n3 = 3u * n1;
-    ctx->h.assign(n1, 1.0f);
-    ctx->inv_sqrt_h.assign(n1, 1.0f);
-    ctx->u2_tmp.assign(n1, 0.0f);
-    ctx->y2_tmp.assign(n1, 0.0f);
-    ctx->denom2_tmp.assign(n1, 0.0f);
-
-    ctx->s_buf.assign(static_cast<size_t>(LIMBA_MAX_M) * n3, 0.0f);
-    ctx->y_buf.assign(static_cast<size_t>(LIMBA_MAX_M) * n3, 0.0f);
-
-    ctx->g_masked.assign(n3, 0.0f);
-    ctx->u_masked.assign(n3, 0.0f);
-    ctx->y_cur.assign(n3, 0.0f);
-    ctx->last_grad.assign(n3, 0.0f);
-    ctx->last_prop.assign(n3, 0.0f);
-    ctx->q_tmp.assign(n3, 0.0f);
-    ctx->whiten_tmp.assign(n3, 0.0f);
-    ctx->r0_tmp.assign(n3, 0.0f);
-    ctx->hy_tmp.assign(n3, 0.0f);
-
-    limba_reset_all(ctx);
-    return ctx;
 }
 
 LimbaContext* limba_create_from_edges(
@@ -393,29 +415,33 @@ LimbaContext* limba_create_from_edges(
     const uint8_t*     pinned_mask,
     const LimbaConfig* cfg
 ) {
-    if (num_vertices <= 0 || (num_edges > 0 && !edge_pairs)) {
+    if (num_vertices <= 0 || num_edges < 0 || (num_edges > 0 && !edge_pairs)) {
         return nullptr;
     }
-    std::vector<std::vector<int32_t>> adj(static_cast<size_t>(num_vertices));
-    for (int32_t e = 0; e < num_edges; ++e) {
-        const int32_t u = edge_pairs[2 * e + 0];
-        const int32_t v = edge_pairs[2 * e + 1];
-        if (u >= 0 && u < num_vertices && v >= 0 && v < num_vertices && u != v) {
-            adj[static_cast<size_t>(u)].push_back(v);
-            adj[static_cast<size_t>(v)].push_back(u);
+    try {
+        std::vector<std::vector<int32_t>> adj(static_cast<size_t>(num_vertices));
+        for (int32_t e = 0; e < num_edges; ++e) {
+            const int32_t u = edge_pairs[2 * e + 0];
+            const int32_t v = edge_pairs[2 * e + 1];
+            if (u >= 0 && u < num_vertices && v >= 0 && v < num_vertices && u != v) {
+                adj[static_cast<size_t>(u)].push_back(v);
+                adj[static_cast<size_t>(v)].push_back(u);
+            }
         }
+        std::vector<int32_t> rp(static_cast<size_t>(num_vertices) + 1u, 0);
+        std::vector<int32_t> nb;
+        nb.reserve(static_cast<size_t>(num_edges) * 2u);
+        for (int32_t i = 0; i < num_vertices; ++i) {
+            auto& row = adj[static_cast<size_t>(i)];
+            std::sort(row.begin(), row.end());
+            row.erase(std::unique(row.begin(), row.end()), row.end());
+            nb.insert(nb.end(), row.begin(), row.end());
+            rp[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(nb.size());
+        }
+        return limba_create_from_csr(num_vertices, rp.data(), nb.data(), pinned_mask, cfg);
+    } catch (...) {
+        return nullptr;
     }
-    std::vector<int32_t> rp(static_cast<size_t>(num_vertices) + 1u, 0);
-    std::vector<int32_t> nb;
-    nb.reserve(static_cast<size_t>(num_edges) * 2u);
-    for (int32_t i = 0; i < num_vertices; ++i) {
-        auto& row = adj[static_cast<size_t>(i)];
-        std::sort(row.begin(), row.end());
-        row.erase(std::unique(row.begin(), row.end()), row.end());
-        nb.insert(nb.end(), row.begin(), row.end());
-        rp[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(nb.size());
-    }
-    return limba_create_from_csr(num_vertices, rp.data(), nb.data(), pinned_mask, cfg);
 }
 
 LimbaContext* limba_create_from_triangles(
@@ -425,20 +451,24 @@ LimbaContext* limba_create_from_triangles(
     const uint8_t*     pinned_mask,
     const LimbaConfig* cfg
 ) {
-    if (num_vertices <= 0 || (num_triangles > 0 && !tri_indices)) {
+    if (num_vertices <= 0 || num_triangles < 0 || (num_triangles > 0 && !tri_indices)) {
         return nullptr;
     }
-    std::vector<int32_t> edges;
-    edges.reserve(static_cast<size_t>(num_triangles) * 6u);
-    for (int32_t t = 0; t < num_triangles; ++t) {
-        const int32_t a = tri_indices[3 * t + 0];
-        const int32_t b = tri_indices[3 * t + 1];
-        const int32_t c = tri_indices[3 * t + 2];
-        edges.push_back(a); edges.push_back(b);
-        edges.push_back(b); edges.push_back(c);
-        edges.push_back(c); edges.push_back(a);
+    try {
+        std::vector<int32_t> edges;
+        edges.reserve(static_cast<size_t>(num_triangles) * 6u);
+        for (int32_t t = 0; t < num_triangles; ++t) {
+            const int32_t a = tri_indices[3 * t + 0];
+            const int32_t b = tri_indices[3 * t + 1];
+            const int32_t c = tri_indices[3 * t + 2];
+            edges.push_back(a); edges.push_back(b);
+            edges.push_back(b); edges.push_back(c);
+            edges.push_back(c); edges.push_back(a);
+        }
+        return limba_create_from_edges(num_vertices, edges.data(), num_triangles * 3, pinned_mask, cfg);
+    } catch (...) {
+        return nullptr;
     }
-    return limba_create_from_edges(num_vertices, edges.data(), num_triangles * 3, pinned_mask, cfg);
 }
 
 LimbaContext* limba_create_from_tets(
@@ -448,24 +478,28 @@ LimbaContext* limba_create_from_tets(
     const uint8_t*     pinned_mask,
     const LimbaConfig* cfg
 ) {
-    if (num_vertices <= 0 || (num_tets > 0 && !tet_indices)) {
+    if (num_vertices <= 0 || num_tets < 0 || (num_tets > 0 && !tet_indices)) {
         return nullptr;
     }
-    std::vector<int32_t> edges;
-    edges.reserve(static_cast<size_t>(num_tets) * 12u);
-    for (int32_t t = 0; t < num_tets; ++t) {
-        const int32_t v0 = tet_indices[4 * t + 0];
-        const int32_t v1 = tet_indices[4 * t + 1];
-        const int32_t v2 = tet_indices[4 * t + 2];
-        const int32_t v3 = tet_indices[4 * t + 3];
-        edges.push_back(v0); edges.push_back(v1);
-        edges.push_back(v0); edges.push_back(v2);
-        edges.push_back(v0); edges.push_back(v3);
-        edges.push_back(v1); edges.push_back(v2);
-        edges.push_back(v1); edges.push_back(v3);
-        edges.push_back(v2); edges.push_back(v3);
+    try {
+        std::vector<int32_t> edges;
+        edges.reserve(static_cast<size_t>(num_tets) * 12u);
+        for (int32_t t = 0; t < num_tets; ++t) {
+            const int32_t v0 = tet_indices[4 * t + 0];
+            const int32_t v1 = tet_indices[4 * t + 1];
+            const int32_t v2 = tet_indices[4 * t + 2];
+            const int32_t v3 = tet_indices[4 * t + 3];
+            edges.push_back(v0); edges.push_back(v1);
+            edges.push_back(v0); edges.push_back(v2);
+            edges.push_back(v0); edges.push_back(v3);
+            edges.push_back(v1); edges.push_back(v2);
+            edges.push_back(v1); edges.push_back(v3);
+            edges.push_back(v2); edges.push_back(v3);
+        }
+        return limba_create_from_edges(num_vertices, edges.data(), num_tets * 6, pinned_mask, cfg);
+    } catch (...) {
+        return nullptr;
     }
-    return limba_create_from_edges(num_vertices, edges.data(), num_tets * 6, pinned_mask, cfg);
 }
 
 void limba_destroy(LimbaContext* ctx) {
@@ -481,6 +515,8 @@ void limba_set_pinned(LimbaContext* ctx, const uint8_t* pinned_mask) {
             ctx->pinned[static_cast<size_t>(i)] = pinned_mask[i] ? 1 : 0;
         }
     }
+    /* Clear L-BFGS history and per-step state so previously pinned/unpinned DOFs cannot poison pairs. */
+    limba_begin_step(ctx);
 }
 
 void limba_set_config(LimbaContext* ctx, const LimbaConfig* cfg) {
@@ -521,25 +557,33 @@ void limba_iterate(
     const uint8_t* pin = ctx->pinned.data();
     float* g = ctx->g_masked.data();
 
-    /* Mask pinned gradients and compute ||g|| and max_i ||g_i||_2 (strictly SO(3)-invariant!). */
+    /* Mask pinned gradients and compute ||g|| and max_i ||g_i||_2 (OpenMP 2.0 / MSVC compatible). */
     double g_norm2 = 0.0;
     float  g_vec_max2 = 0.0f;
-    #pragma omp parallel for reduction(+:g_norm2) reduction(max:g_vec_max2) schedule(static) if(N >= kOmpThreshold)
-    for (int32_t i = 0; i < N; ++i) {
-        if (pin[i]) {
-            g[3 * i + 0] = 0.0f;
-            g[3 * i + 1] = 0.0f;
-            g[3 * i + 2] = 0.0f;
-        } else {
-            const float gx = grad_xyz[3 * i + 0];
-            const float gy = grad_xyz[3 * i + 1];
-            const float gz = grad_xyz[3 * i + 2];
-            g[3 * i + 0] = gx;
-            g[3 * i + 1] = gy;
-            g[3 * i + 2] = gz;
-            const float gn2 = gx * gx + gy * gy + gz * gz;
-            g_norm2 += static_cast<double>(gn2);
-            if (gn2 > g_vec_max2) g_vec_max2 = gn2;
+    #pragma omp parallel reduction(+:g_norm2) if(N >= kOmpThreshold)
+    {
+        float local_max2 = 0.0f;
+        #pragma omp for schedule(static)
+        for (int32_t i = 0; i < N; ++i) {
+            if (pin[i]) {
+                g[3 * i + 0] = 0.0f;
+                g[3 * i + 1] = 0.0f;
+                g[3 * i + 2] = 0.0f;
+            } else {
+                const float gx = grad_xyz[3 * i + 0];
+                const float gy = grad_xyz[3 * i + 1];
+                const float gz = grad_xyz[3 * i + 2];
+                g[3 * i + 0] = gx;
+                g[3 * i + 1] = gy;
+                g[3 * i + 2] = gz;
+                const float gn2 = gx * gx + gy * gy + gz * gz;
+                g_norm2 += static_cast<double>(gn2);
+                if (gn2 > local_max2) local_max2 = gn2;
+            }
+        }
+        #pragma omp critical
+        {
+            if (local_max2 > g_vec_max2) g_vec_max2 = local_max2;
         }
     }
 

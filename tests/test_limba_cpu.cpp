@@ -226,11 +226,95 @@ static void test_substep_config_and_per_vertex_cap() {
     std::printf("[test_substep_and_cap]      PASSED (max_step=%.4f, spiked_norm=%.4f)\n", sc.max_step, n10);
 }
 
+static void test_csr_validation_symmetrization_and_safety() {
+    // 1. Invalid CSR & negative counts must return nullptr cleanly
+    int32_t bad_start[] = {1, 2, 2};
+    int32_t bad_mono[]  = {0, 2, 1};
+    int32_t bad_neg[]   = {0, -1, 1};
+    int32_t good_rp[]   = {0, 1, 1};
+    int32_t dummy_nb[]  = {1, 0};
+    CHECK(limba_create_from_csr(2, bad_start, dummy_nb, nullptr, nullptr) == nullptr, "row_ptr[0] != 0 must fail");
+    CHECK(limba_create_from_csr(2, bad_mono, dummy_nb, nullptr, nullptr) == nullptr, "non-monotonic row_ptr must fail");
+    CHECK(limba_create_from_csr(2, bad_neg, dummy_nb, nullptr, nullptr) == nullptr, "negative row_ptr must fail");
+    CHECK(limba_create_from_csr(2, good_rp, nullptr, nullptr, nullptr) == nullptr, "null neighbors with nnz>0 must fail");
+    CHECK(limba_create_from_edges(4, dummy_nb, -1, nullptr, nullptr) == nullptr, "negative num_edges must fail");
+    CHECK(limba_create_from_triangles(4, dummy_nb, -1, nullptr, nullptr) == nullptr, "negative num_triangles must fail");
+    CHECK(limba_create_from_tets(4, dummy_nb, -1, nullptr, nullptr) == nullptr, "negative num_tets must fail");
+
+    // 2. Asymmetric (upper-triangular) CSR must auto-symmetrize and match symmetric CSR bit-for-bit
+    Grid2D grid(6, 6, 50.0f);
+    std::vector<std::vector<int32_t>> sym_adj(grid.n), asym_adj(grid.n);
+    for (size_t e = 0; e < grid.edge_k.size(); ++e) {
+        int u = grid.edges[2 * e], v = grid.edges[2 * e + 1];
+        sym_adj[u].push_back(v); sym_adj[v].push_back(u);
+        if (u < v) asym_adj[u].push_back(v); else asym_adj[v].push_back(u);
+    }
+    std::vector<int32_t> sym_rp(grid.n + 1, 0), sym_nb, asym_rp(grid.n + 1, 0), asym_nb;
+    for (int i = 0; i < grid.n; ++i) {
+        sym_nb.insert(sym_nb.end(), sym_adj[i].begin(), sym_adj[i].end());
+        sym_rp[i + 1] = static_cast<int32_t>(sym_nb.size());
+        asym_nb.insert(asym_nb.end(), asym_adj[i].begin(), asym_adj[i].end());
+        asym_rp[i + 1] = static_cast<int32_t>(asym_nb.size());
+    }
+    LimbaConfig cfg = limba_default_config();
+    cfg.memory_m = LIMBA_MAX_M; // exercise memory_m = 8
+    cfg.max_step = 1.0f;
+    auto opt_sym  = limba::Optimizer::from_csr(grid.n, sym_rp.data(), sym_nb.data(), grid.pinned.data(), &cfg);
+    auto opt_asym = limba::Optimizer::from_csr(grid.n, asym_rp.data(), asym_nb.data(), grid.pinned.data(), &cfg);
+    std::vector<float> x1(3 * grid.n, 0.0f), x2(3 * grid.n, 0.0f), g1(3 * grid.n), g2(3 * grid.n), d1(3 * grid.n), d2(3 * grid.n);
+    std::mt19937 rng8(42);
+    std::normal_distribution<float> nd8(0.0f, 0.02f);
+    for (int i = 0; i < grid.n; ++i) {
+        if (!grid.pinned[i]) {
+            for (int c = 0; c < 3; ++c) x1[3 * i + c] = x2[3 * i + c] = nd8(rng8);
+        }
+    }
+    opt_sym.begin_step();
+    opt_asym.begin_step();
+    int32_t max_hist = 0;
+    for (int it = 0; it < 15; ++it) {
+        grid.energy_and_grad(x1, g1);
+        grid.energy_and_grad(x2, g2);
+        opt_sym.iterate(g1.data(), nullptr, d1.data());
+        opt_asym.iterate(g2.data(), nullptr, d2.data());
+        for (int i = 0; i < 3 * grid.n; ++i) {
+            CHECK(d1[i] == d2[i], "Asymmetric CSR must auto-symmetrize identically to symmetric CSR");
+            x1[i] += d1[i]; x2[i] += d2[i];
+        }
+        if (opt_sym.history_len() > max_hist) max_hist = opt_sym.history_len();
+    }
+    CHECK(max_hist == LIMBA_MAX_M, "memory_m=8 should accumulate 8 L-BFGS pairs");
+    CHECK(opt_sym.history_len() > 0, "history should be non-empty before set_pinned");
+
+    // 3. set_pinned must clear L-BFGS history
+    std::vector<uint8_t> new_pin = grid.pinned;
+    new_pin[grid.n - 1] = 1;
+    opt_sym.set_pinned(new_pin.data());
+    CHECK(opt_sym.history_len() == 0, "set_pinned must clear L-BFGS history");
+
+    // 4. Out-of-range / NaN config values must be sanitized cleanly
+    LimbaConfig bad_cfg{};
+    bad_cfg.memory_m = 999;
+    bad_cfg.neumann_w = std::nanf("");
+    bad_cfg.c_strain = -5.0f;
+    bad_cfg.eta_up = 2.5f;
+    bad_cfg.eta_down = -1.0f;
+    bad_cfg.kink_thresh = 0.5f;
+    bad_cfg.initial_scale = -1.0f;
+    opt_sym.set_config(bad_cfg);
+    grid.energy_and_grad(x1, g1);
+    opt_sym.iterate(g1.data(), nullptr, d1.data());
+    for (float v : d1) CHECK(std::isfinite(v), "Sanitized bad config must produce finite updates");
+
+    std::printf("[test_csr_safety_and_m8]    PASSED (CSR validation, auto-sym, m=8, set_pinned reset)\n");
+}
+
 int main() {
     test_high_kappa_quadratic();
     test_so3_equivariance();
     test_dat_truncation_robustness();
     test_substep_config_and_per_vertex_cap();
+    test_csr_validation_symmetrization_and_safety();
     std::printf("ALL LIMBA CPU TESTS PASSED!\n");
     return 0;
 }

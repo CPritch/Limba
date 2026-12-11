@@ -1,13 +1,13 @@
 #version 450
 /*
- * Limba — GLSL 450 Compute Shader: Kernel 5 (Scalar L-BFGS Loop 2 + Rayleigh Gamma + Descent Guard)
+ * Limba — GLSL 450 Compute Shader: Kernel 5 (Deterministic Parallel Reduction + Scalar L-BFGS Loop 2)
  * SPDX-License-Identifier: MIT OR Apache-2.0
  * Copyright (c) 2026 Charles Pritchard (CPritch)
  *
  * Dispatch: (1, 1, 1)
  */
 
-layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(std140, set = 0, binding = 0) uniform LimbaParams {
     uint  num_vertices;
@@ -25,13 +25,67 @@ layout(std140, set = 0, binding = 0) uniform LimbaParams {
 } params;
 
 layout(std430, set = 0, binding = 6) buffer StateBuf { float st_mem[]; };
-layout(std430, set = 0, binding = 7) buffer RedBuf   { uint  red_bits[]; };
+layout(std430, set = 0, binding = 7) buffer RedBuf   { float red_buf[]; };
 
-float readRed(uint idx) { return uintBitsToFloat(red_bits[idx]); }
+const uint MAX_M    = 8u;
+const uint RED_SIZE = 48u;
+
+shared float s_red[128];
+
+float wgReduceSum(float v) {
+    uint tid = gl_LocalInvocationID.x;
+    s_red[tid] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) s_red[tid] += s_red[tid + s];
+        barrier();
+    }
+    return s_red[0];
+}
+
+float ctaReduceSum(uint tid, uint slot, uint num_groups, bool is_active) {
+    float sum = 0.0;
+    float comp = 0.0;
+    uint row_base = RED_SIZE + slot * num_groups;
+    for (uint b_base = 0u; b_base < num_groups; b_base += 128u) {
+        uint idx = b_base + tid;
+        if (is_active && idx < num_groups) {
+            float v = red_buf[row_base + idx] - comp;
+            float t = sum + v;
+            comp = (t - sum) - v;
+            sum = t;
+        }
+    }
+    return wgReduceSum(sum);
+}
 
 void main() {
-    if (st_mem[8] > 0.5) {
-        for (uint i = 0u; i < 36u; ++i) red_bits[i] = 0u;
+    uint tid = gl_LocalInvocationID.x;
+    uint num_groups = (params.num_vertices + 127u) / 128u;
+    bool active_step = (st_mem[8] <= 0.5);
+    uint hist_len_u = active_step ? uint(st_mem[2]) : 0u;
+    int  last_sl_r  = active_step ? int(st_mem[11]) : -1;
+
+    float r7 = ctaReduceSum(tid, 7u, num_groups, active_step);
+    float r8 = ctaReduceSum(tid, 8u, num_groups, active_step && (last_sl_r >= 0));
+    if (tid == 0u && active_step) {
+        red_buf[7] = r7;
+        if (last_sl_r >= 0) red_buf[8] = r8;
+    }
+
+    for (uint k = 0u; k < MAX_M; ++k) {
+        bool active_k = active_step && (k < hist_len_u);
+        uint sl = active_k ? uint(st_mem[16u + k]) : 0u;
+        float ryr = ctaReduceSum(tid, 34u + sl, num_groups, active_k);
+        if (tid == 0u && active_k) {
+            red_buf[34u + sl] = ryr;
+        }
+    }
+
+    if (tid != 0u) return;
+
+    if (!active_step) {
+        for (uint i = 0u; i < RED_SIZE; ++i) red_buf[i] = 0.0;
         return;
     }
     if (st_mem[13] > 0.5) st_mem[1] = 1.0;
@@ -42,8 +96,8 @@ void main() {
     float gamma  = def_g;
 
     if (hist_len > 0) {
-        int last_sl = int(st_mem[11]);
-        gamma = clamp(st_mem[28 + last_sl] / max(readRed(8u), 1e-20), 0.15, 2.5);
+        uint last_sl = uint(st_mem[11]);
+        gamma = clamp(st_mem[32u + last_sl] / max(red_buf[8], 1e-20), 0.15, 2.5);
         gain  = 0.7 * gain + 0.3 * gamma;
         st_mem[3] = gain;
     } else {
@@ -51,21 +105,21 @@ void main() {
     }
     st_mem[10] = gamma;
 
-    for (int sl = 0; sl < 6; ++sl) st_mem[40 + sl] = 0.0;
+    for (uint sl = 0u; sl < MAX_M; ++sl) st_mem[48u + sl] = 0.0;
     for (int i = 0; i < hist_len; ++i) {
-        int si = int(st_mem[16 + i]);
-        float yr = gamma * readRed(uint(28 + si));
+        uint si = uint(st_mem[16 + i]);
+        float yr = gamma * red_buf[34u + si];
         for (int j = 0; j < i; ++j) {
-            int sj = int(st_mem[16 + j]);
-            yr += st_mem[40 + sj] * st_mem[48 + sj * 6 + si];
+            uint sj = uint(st_mem[16 + j]);
+            yr += st_mem[48u + sj] * st_mem[64u + sj * MAX_M + si];
         }
-        st_mem[40 + si] = st_mem[34 + si] - st_mem[22 + si] * yr;
+        st_mem[48u + si] = st_mem[40u + si] - st_mem[24u + si] * yr;
     }
 
-    float g_dot_r = gamma * readRed(7u);
+    float g_dot_r = gamma * red_buf[7];
     for (int k = 0; k < hist_len; ++k) {
-        int sk = int(st_mem[16 + k]);
-        g_dot_r += st_mem[40 + sk] * readRed(uint(10 + sk));
+        uint sk = uint(st_mem[16 + k]);
+        g_dot_r += st_mem[48u + sk] * red_buf[10u + sk];
     }
     if (g_dot_r <= 0.0) {
         st_mem[12] = 1.0;
@@ -76,5 +130,5 @@ void main() {
 
     st_mem[0] += 1.0;
     st_mem[4]  = st_mem[15];
-    for (uint i = 0u; i < 36u; ++i) red_bits[i] = 0u;
+    for (uint i = 0u; i < RED_SIZE; ++i) red_buf[i] = 0.0;
 }

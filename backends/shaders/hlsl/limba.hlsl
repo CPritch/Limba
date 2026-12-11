@@ -4,7 +4,12 @@
  * Copyright (c) 2026 Charles Pritchard (CPritch)
  *
  * Dual-annotated with DX12 register() slots and [[vk::binding()]] for direct
- * compilation via DXC, FXC, or glslangValidator (-D). Zero host sync.
+ * compilation via DXC (-T cs_6_0 or -spirv) or glslangValidator (-D).
+ * Zero host sync and zero atomics (bit-deterministic parallel workgroup reductions).
+ *
+ * Buffer sizes:
+ *   st_mem  : 128 + 79 * N floats (header 128 floats + 79 floats/vertex; init st_mem[3]=1/(1+w), h=1.0)
+ *   red_buf : 48 + 48 * ceil(N / 128) floats (zero-filled at init)
  */
 
 [[vk::binding(0, 0)]]
@@ -29,31 +34,13 @@ cbuffer LimbaParams : register(b0) {
 [[vk::binding(4, 0)]] StructuredBuffer<uint>     topo_data     : register(t2);
 [[vk::binding(5, 0)]] StructuredBuffer<float4>   vert_meta     : register(t3);
 [[vk::binding(6, 0)]] RWStructuredBuffer<float>  st_mem        : register(u1);
-[[vk::binding(7, 0)]] RWStructuredBuffer<uint>   red_bits      : register(u2);
+[[vk::binding(7, 0)]] RWStructuredBuffer<float>  red_buf       : register(u2);
+
+static const uint MAX_M    = 8u;
+static const uint RED_SIZE = 48u;
+static const uint ST_HDR   = 128u;
 
 groupshared float s_red[128];
-
-void atomicAddFloat(uint idx, float val) {
-    if (val == 0.0) return;
-    uint old_bits = red_bits[idx];
-    uint orig;
-    [allow_uav_condition]
-    for (int iter = 0; iter < 64; ++iter) {
-        uint new_bits = asuint(asfloat(old_bits) + val);
-        InterlockedCompareExchange(red_bits[idx], old_bits, new_bits, orig);
-        if (orig == old_bits) break;
-        old_bits = orig;
-    }
-}
-
-void atomicMaxNonNegFloat(uint idx, float val) {
-    if (val <= 0.0) return;
-    uint orig;
-    InterlockedMax(red_bits[idx], asuint(val), orig);
-}
-
-float readRed(uint idx) { return asfloat(red_bits[idx]); }
-void  writeRed(uint idx, float v) { red_bits[idx] = asuint(v); }
 
 float wgReduceSum(uint tid, float v) {
     s_red[tid] = v;
@@ -75,6 +62,34 @@ float wgReduceMax(uint tid, float v) {
     return s_red[0];
 }
 
+float ctaReduceSum(uint tid, uint slot, uint num_groups, bool is_active) {
+    float sum = 0.0;
+    float comp = 0.0;
+    uint row_base = RED_SIZE + slot * num_groups;
+    for (uint b_base = 0u; b_base < num_groups; b_base += 128u) {
+        uint idx = b_base + tid;
+        if (is_active && idx < num_groups) {
+            float v = red_buf[row_base + idx] - comp;
+            float t = sum + v;
+            comp = (t - sum) - v;
+            sum = t;
+        }
+    }
+    return wgReduceSum(tid, sum);
+}
+
+float ctaReduceMax(uint tid, uint slot, uint num_groups, bool is_active) {
+    float mx = 0.0;
+    uint row_base = RED_SIZE + slot * num_groups;
+    for (uint b_base = 0u; b_base < num_groups; b_base += 128u) {
+        uint idx = b_base + tid;
+        if (is_active && idx < num_groups) {
+            mx = max(mx, red_buf[row_base + idx]);
+        }
+    }
+    return wgReduceMax(tid, mx);
+}
+
 [numthreads(64, 1, 1)]
 void limba_begin_step(uint3 lid : SV_GroupThreadID) {
     uint tid = lid.x;
@@ -83,28 +98,34 @@ void limba_begin_step(uint3 lid : SV_GroupThreadID) {
         st_mem[2] = 0.0;
         st_mem[4] = 0.0;
     }
-    if (tid < 36u) {
-        red_bits[tid] = 0u;
+    if (tid < RED_SIZE) {
+        red_buf[tid] = 0.0;
     }
 }
 
 [numthreads(128, 1, 1)]
-void limba_k1_prep_curv_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID) {
+void limba_k1_prep_curv_reduce(
+    uint3 gid  : SV_DispatchThreadID,
+    uint3 lid  : SV_GroupThreadID,
+    uint3 wgid : SV_GroupID
+) {
     uint i = gid.x;
     uint tid = lid.x;
+    uint wg = wgid.x;
     uint n = num_vertices;
+    uint num_groups = (n + 127u) / 128u;
     bool valid = (i < n);
     float4 meta = valid ? vert_meta[i] : float4(0.0, 0.0, 0.0, 0.0);
     bool free_v = valid && (meta.z > 0.5);
 
-    uint off_den2  = 96u + 2u * n;
-    uint off_y2    = 96u + 3u * n;
-    uint off_gmask = 96u + 4u * n;
-    uint off_umask = 96u + 7u * n;
-    uint off_ycur  = 96u + 10u * n;
-    uint off_lastg = 96u + 13u * n;
-    uint off_sbuf  = 96u + 31u * n;
-    uint off_ybuf  = 96u + 49u * n;
+    uint off_den2  = ST_HDR + 2u * n;
+    uint off_y2    = ST_HDR + 3u * n;
+    uint off_gmask = ST_HDR + 4u * n;
+    uint off_umask = ST_HDR + 7u * n;
+    uint off_ycur  = ST_HDR + 10u * n;
+    uint off_lastg = ST_HDR + 13u * n;
+    uint off_sbuf  = ST_HDR + 31u * n;
+    uint off_ybuf  = ST_HDR + 55u * n;
 
     float3 g = float3(0.0, 0.0, 0.0);
     if (free_v) {
@@ -120,8 +141,8 @@ void limba_k1_prep_curv_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_G
     float b_gn2  = wgReduceSum(tid, gn2);
     float b_gmax = wgReduceMax(tid, gn2);
     if (tid == 0u) {
-        atomicAddFloat(0u, b_gn2);
-        atomicMaxNonNegFloat(1u, b_gmax);
+        red_buf[RED_SIZE + 0u * num_groups + wg] = b_gn2;
+        red_buf[RED_SIZE + 1u * num_groups + wg] = b_gmax;
     }
 
     bool has_prev = (st_mem[0] > 0.5);
@@ -180,17 +201,17 @@ void limba_k1_prep_curv_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_G
     float r_ug   = wgReduceSum(tid, ug);
     float r_den2 = wgReduceSum(tid, den2);
     if (tid == 0u && has_prev) {
-        atomicAddFloat(2u,  r_u2);
-        atomicAddFloat(3u,  r_y2);
-        atomicAddFloat(4u,  r_sy);
-        atomicAddFloat(5u,  r_den2);
-        atomicAddFloat(6u,  r_y2);
-        atomicAddFloat(34u, r_ug);
+        red_buf[RED_SIZE + 2u  * num_groups + wg] = r_u2;
+        red_buf[RED_SIZE + 3u  * num_groups + wg] = r_y2;
+        red_buf[RED_SIZE + 4u  * num_groups + wg] = r_sy;
+        red_buf[RED_SIZE + 5u  * num_groups + wg] = r_den2;
+        red_buf[RED_SIZE + 6u  * num_groups + wg] = r_y2;
+        red_buf[RED_SIZE + 42u * num_groups + wg] = r_ug;
     }
 
     uint hist_len = has_prev ? (uint)st_mem[2] : 0u;
     uint stride = 3u * n;
-    for (uint k = 0u; k < 6u; ++k) {
+    for (uint k = 0u; k < MAX_M; ++k) {
         bool active_k = (k < hist_len);
         uint sl = active_k ? (uint)st_mem[16u + k] : 0u;
         float d_sg = 0.0, d_sy = 0.0, d_uy = 0.0;
@@ -207,23 +228,65 @@ void limba_k1_prep_curv_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_G
         float b_sy = wgReduceSum(tid, d_sy);
         float b_uy = wgReduceSum(tid, d_uy);
         if (tid == 0u && active_k) {
-            atomicAddFloat(10u + sl, b_sg);
-            atomicAddFloat(16u + sl, b_sy);
-            atomicAddFloat(22u + sl, b_uy);
+            red_buf[RED_SIZE + (10u + sl) * num_groups + wg] = b_sg;
+            red_buf[RED_SIZE + (18u + sl) * num_groups + wg] = b_sy;
+            red_buf[RED_SIZE + (26u + sl) * num_groups + wg] = b_uy;
         }
     }
 }
 
-[numthreads(1, 1, 1)]
-void limba_k2_scalar_loop1() {
-    float step_iter   = st_mem[0];
+[numthreads(128, 1, 1)]
+void limba_k2_scalar_loop1(uint3 lid : SV_GroupThreadID) {
+    uint tid = lid.x;
+    uint num_groups = (num_vertices + 127u) / 128u;
+    float step_iter = st_mem[0];
+    bool has_prev = (step_iter > 0.5);
+    uint hist_len_u = has_prev ? (uint)st_mem[2] : 0u;
+
+    float r0 = ctaReduceSum(tid, 0u, num_groups, true);
+    float r1 = ctaReduceMax(tid, 1u, num_groups, true);
+    if (tid == 0u) {
+        red_buf[0] = r0;
+        red_buf[1] = r1;
+    }
+
+    float r2  = ctaReduceSum(tid, 2u,  num_groups, has_prev);
+    float r3  = ctaReduceSum(tid, 3u,  num_groups, has_prev);
+    float r4  = ctaReduceSum(tid, 4u,  num_groups, has_prev);
+    float r5  = ctaReduceSum(tid, 5u,  num_groups, has_prev);
+    float r6  = ctaReduceSum(tid, 6u,  num_groups, has_prev);
+    float r42 = ctaReduceSum(tid, 42u, num_groups, has_prev);
+    if (tid == 0u && has_prev) {
+        red_buf[2]  = r2;
+        red_buf[3]  = r3;
+        red_buf[4]  = r4;
+        red_buf[5]  = r5;
+        red_buf[6]  = r6;
+        red_buf[42] = r42;
+    }
+
+    for (uint k = 0u; k < MAX_M; ++k) {
+        bool active_k = has_prev && (k < hist_len_u);
+        uint sl = active_k ? (uint)st_mem[16u + k] : 0u;
+        float rsg = ctaReduceSum(tid, 10u + sl, num_groups, active_k);
+        float rsy = ctaReduceSum(tid, 18u + sl, num_groups, active_k);
+        float ruy = ctaReduceSum(tid, 26u + sl, num_groups, active_k);
+        if (tid == 0u && active_k) {
+            red_buf[10u + sl] = rsg;
+            red_buf[18u + sl] = rsy;
+            red_buf[26u + sl] = ruy;
+        }
+    }
+
+    if (tid != 0u) return;
+
     float has_h       = st_mem[1];
     int   hist_len    = (int)st_mem[2];
     float g_prev_norm = st_mem[4];
-    int   mem_m       = (int)min(memory_m, 6u);
+    int   mem_m       = (int)clamp(memory_m, 1u, MAX_M);
 
-    float g_norm = sqrt(max(readRed(0u), 0.0));
-    float g_vmax = sqrt(max(readRed(1u), 0.0));
+    float g_norm = sqrt(max(red_buf[0], 0.0));
+    float g_vmax = sqrt(max(red_buf[1], 0.0));
     st_mem[15] = g_norm;
 
     if (g_norm < 1e-20) {
@@ -253,14 +316,14 @@ void limba_k2_scalar_loop1() {
     int   write_slot  = -1;
     float kink        = 0.0;
     float update_curv = 0.0;
-    for (int sl = 0; sl < 6; ++sl) st_mem[34 + sl] = 0.0;
+    for (uint sl = 0u; sl < MAX_M; ++sl) st_mem[40u + sl] = 0.0;
 
-    if (step_iter > 0.5) {
-        float u_norm   = sqrt(max(readRed(2u), 0.0));
-        float y_norm   = sqrt(max(readRed(3u), 0.0));
-        float sy       = readRed(4u);
-        float sum_den2 = readRed(5u);
-        float sum_y2   = readRed(6u);
+    if (has_prev) {
+        float u_norm   = sqrt(max(red_buf[2], 0.0));
+        float y_norm   = sqrt(max(red_buf[3], 0.0));
+        float sy       = red_buf[4];
+        float sum_den2 = red_buf[5];
+        float sum_y2   = red_buf[6];
 
         if (u_norm > 1e-20) {
             update_curv = 1.0;
@@ -279,24 +342,23 @@ void limba_k2_scalar_loop1() {
                 if (hist_len < mem_m) {
                     new_slot = hist_len;
                     st_mem[16 + hist_len] = (float)new_slot;
-                    hist_len += 1;
+                    ++hist_len;
                 } else {
                     new_slot = (int)st_mem[16];
-                    for (int k = 0; k < mem_m - 1; ++k) {
-                        st_mem[16 + k] = st_mem[16 + k + 1];
-                    }
+                    for (int k = 0; k < mem_m - 1; ++k) st_mem[16 + k] = st_mem[16 + k + 1];
                     st_mem[16 + mem_m - 1] = (float)new_slot;
                 }
                 write_slot = new_slot;
-                st_mem[22 + new_slot] = 1.0 / (sy + lm_damp * un_yn + 1e-12);
-                st_mem[28 + new_slot] = sy;
-                writeRed((uint)(10 + new_slot), readRed(34u));
+                uint ns = (uint)new_slot;
+                st_mem[24u + ns] = 1.0 / (sy + lm_damp * un_yn + 1e-12);
+                st_mem[32u + ns] = sy;
+                red_buf[10u + ns] = red_buf[42];
 
-                st_mem[48 + new_slot * 6 + new_slot] = sy;
+                st_mem[64u + ns * MAX_M + ns] = sy;
                 for (int k = 0; k < hist_len - 1; ++k) {
-                    int os = (int)st_mem[16 + k];
-                    st_mem[48 + os * 6 + new_slot] = readRed((uint)(16 + os));
-                    st_mem[48 + new_slot * 6 + os] = readRed((uint)(22 + os));
+                    uint os = (uint)st_mem[16 + k];
+                    st_mem[64u + os * MAX_M + ns] = red_buf[18u + os];
+                    st_mem[64u + ns * MAX_M + os] = red_buf[26u + os];
                 }
             } else {
                 hist_len = 0;
@@ -311,19 +373,19 @@ void limba_k2_scalar_loop1() {
     st_mem[11] = (hist_len > 0) ? st_mem[16 + hist_len - 1] : -1.0;
 
     for (int i = hist_len - 1; i >= 0; --i) {
-        int si = (int)st_mem[16 + i];
-        float sq = readRed((uint)(10 + si));
+        uint si = (uint)st_mem[16 + i];
+        float sq = red_buf[10u + si];
         for (int j = i + 1; j < hist_len; ++j) {
-            int sj = (int)st_mem[16 + j];
-            sq -= st_mem[34 + sj] * st_mem[48 + si * 6 + sj];
+            uint sj = (uint)st_mem[16 + j];
+            sq -= st_mem[40u + sj] * st_mem[64u + si * MAX_M + sj];
         }
-        st_mem[34 + si] = st_mem[22 + si] * sq;
+        st_mem[40u + si] = st_mem[24u + si] * sq;
     }
 
-    red_bits[7] = 0u;
-    red_bits[8] = 0u;
-    red_bits[9] = 0u;
-    for (uint sl = 0u; sl < 6u; ++sl) red_bits[28u + sl] = 0u;
+    red_buf[7] = 0.0;
+    red_buf[8] = 0.0;
+    red_buf[9] = 0.0;
+    for (uint sl = 0u; sl < MAX_M; ++sl) red_buf[34u + sl] = 0.0;
 }
 
 [numthreads(128, 1, 1)]
@@ -336,19 +398,19 @@ void limba_k3_curv_whiten(uint3 gid : SV_DispatchThreadID) {
     float4 meta = vert_meta[i];
     bool free_v = (meta.z > 0.5);
 
-    uint off_h      = 96u;
-    uint off_ish    = 96u + n;
-    uint off_den2   = 96u + 2u * n;
-    uint off_y2     = 96u + 3u * n;
-    uint off_gmask  = 96u + 4u * n;
-    uint off_umask  = 96u + 7u * n;
-    uint off_ycur   = 96u + 10u * n;
-    uint off_wq     = 96u + 16u * n;
-    uint off_qself  = 96u + 19u * n;
-    uint off_wyl    = 96u + 22u * n;
-    uint off_ylself = 96u + 25u * n;
-    uint off_sbuf   = 96u + 31u * n;
-    uint off_ybuf   = 96u + 49u * n;
+    uint off_h      = ST_HDR;
+    uint off_ish    = ST_HDR + n;
+    uint off_den2   = ST_HDR + 2u * n;
+    uint off_y2     = ST_HDR + 3u * n;
+    uint off_gmask  = ST_HDR + 4u * n;
+    uint off_umask  = ST_HDR + 7u * n;
+    uint off_ycur   = ST_HDR + 10u * n;
+    uint off_wq     = ST_HDR + 16u * n;
+    uint off_qself  = ST_HDR + 19u * n;
+    uint off_wyl    = ST_HDR + 22u * n;
+    uint off_ylself = ST_HDR + 25u * n;
+    uint off_sbuf   = ST_HDR + 31u * n;
+    uint off_ybuf   = ST_HDR + 55u * n;
 
     float hi = st_mem[off_h + i];
     if (st_mem[13] > 0.5) {
@@ -387,7 +449,7 @@ void limba_k3_curv_whiten(uint3 gid : SV_DispatchThreadID) {
     int hist_len = (int)st_mem[2];
     for (int k = 0; k < hist_len; ++k) {
         uint sl = (uint)st_mem[16 + k];
-        float ak = st_mem[34u + sl];
+        float ak = st_mem[40u + sl];
         uint yo = off_ybuf + sl * stride + 3u * i;
         q -= ak * float3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
     }
@@ -405,7 +467,7 @@ void limba_k3_curv_whiten(uint3 gid : SV_DispatchThreadID) {
     int last_sl = (int)st_mem[11];
     if (last_sl >= 0) {
         uint yo = off_ybuf + (uint)last_sl * stride + 3u * i;
-        float3 yl = float3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
+        float3 yl  = float3(st_mem[yo], st_mem[yo + 1u], st_mem[yo + 2u]);
         float3 yls = yl * ish;
         float3 wyl = yls * isd;
         st_mem[off_ylself + 3u * i]      = yls.x;
@@ -418,21 +480,27 @@ void limba_k3_curv_whiten(uint3 gid : SV_DispatchThreadID) {
 }
 
 [numthreads(128, 1, 1)]
-void limba_k4_neumann_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_GroupThreadID) {
+void limba_k4_neumann_reduce(
+    uint3 gid  : SV_DispatchThreadID,
+    uint3 lid  : SV_GroupThreadID,
+    uint3 wgid : SV_GroupID
+) {
     bool active_step = (st_mem[8] <= 0.5);
     uint i = gid.x;
     uint tid = lid.x;
+    uint wg = wgid.x;
     uint n = num_vertices;
+    uint num_groups = (n + 127u) / 128u;
     bool valid = active_step && (i < n);
 
-    uint off_ish    = 96u + n;
-    uint off_gmask  = 96u + 4u * n;
-    uint off_wq     = 96u + 16u * n;
-    uint off_qself  = 96u + 19u * n;
-    uint off_wyl    = 96u + 22u * n;
-    uint off_ylself = 96u + 25u * n;
-    uint off_r0     = 96u + 28u * n;
-    uint off_ybuf   = 96u + 49u * n;
+    uint off_ish    = ST_HDR + n;
+    uint off_gmask  = ST_HDR + 4u * n;
+    uint off_wq     = ST_HDR + 16u * n;
+    uint off_qself  = ST_HDR + 19u * n;
+    uint off_wyl    = ST_HDR + 22u * n;
+    uint off_ylself = ST_HDR + 25u * n;
+    uint off_r0     = ST_HDR + 28u * n;
+    uint off_ybuf   = ST_HDR + 55u * n;
 
     uint hist_len = active_step ? (uint)st_mem[2] : 0u;
     int  last_sl  = active_step ? (int)st_mem[11] : -1;
@@ -474,7 +542,9 @@ void limba_k4_neumann_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_Gro
         gr = dot(g, r0);
     }
     float b_gr = wgReduceSum(tid, gr);
-    if (tid == 0u && active_step) atomicAddFloat(7u, b_gr);
+    if (tid == 0u && active_step) {
+        red_buf[RED_SIZE + 7u * num_groups + wg] = b_gr;
+    }
 
     uint stride = 3u * n;
     float yhy = 0.0;
@@ -484,9 +554,11 @@ void limba_k4_neumann_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_Gro
         yhy = dot(yl, hy);
     }
     float b_yhy = wgReduceSum(tid, yhy);
-    if (tid == 0u && active_step && last_sl >= 0) atomicAddFloat(8u, b_yhy);
+    if (tid == 0u && active_step && last_sl >= 0) {
+        red_buf[RED_SIZE + 8u * num_groups + wg] = b_yhy;
+    }
 
-    for (uint k = 0u; k < 6u; ++k) {
+    for (uint k = 0u; k < MAX_M; ++k) {
         bool active_k = (k < hist_len);
         uint sl = active_k ? (uint)st_mem[16u + k] : 0u;
         float yr = 0.0;
@@ -496,14 +568,40 @@ void limba_k4_neumann_reduce(uint3 gid : SV_DispatchThreadID, uint3 lid : SV_Gro
             yr = dot(yk, r0);
         }
         float b_yr = wgReduceSum(tid, yr);
-        if (tid == 0u && active_k) atomicAddFloat(28u + sl, b_yr);
+        if (tid == 0u && active_k) {
+            red_buf[RED_SIZE + (34u + sl) * num_groups + wg] = b_yr;
+        }
     }
 }
 
-[numthreads(1, 1, 1)]
-void limba_k5_scalar_loop2() {
-    if (st_mem[8] > 0.5) {
-        for (uint i = 0u; i < 36u; ++i) red_bits[i] = 0u;
+[numthreads(128, 1, 1)]
+void limba_k5_scalar_loop2(uint3 lid : SV_GroupThreadID) {
+    uint tid = lid.x;
+    uint num_groups = (num_vertices + 127u) / 128u;
+    bool active_step = (st_mem[8] <= 0.5);
+    uint hist_len_u = active_step ? (uint)st_mem[2] : 0u;
+    int  last_sl_r  = active_step ? (int)st_mem[11] : -1;
+
+    float r7 = ctaReduceSum(tid, 7u, num_groups, active_step);
+    float r8 = ctaReduceSum(tid, 8u, num_groups, active_step && (last_sl_r >= 0));
+    if (tid == 0u && active_step) {
+        red_buf[7] = r7;
+        if (last_sl_r >= 0) red_buf[8] = r8;
+    }
+
+    for (uint k = 0u; k < MAX_M; ++k) {
+        bool active_k = active_step && (k < hist_len_u);
+        uint sl = active_k ? (uint)st_mem[16u + k] : 0u;
+        float ryr = ctaReduceSum(tid, 34u + sl, num_groups, active_k);
+        if (tid == 0u && active_k) {
+            red_buf[34u + sl] = ryr;
+        }
+    }
+
+    if (tid != 0u) return;
+
+    if (!active_step) {
+        for (uint i = 0u; i < RED_SIZE; ++i) red_buf[i] = 0.0;
         return;
     }
     if (st_mem[13] > 0.5) st_mem[1] = 1.0;
@@ -514,8 +612,8 @@ void limba_k5_scalar_loop2() {
     float gamma  = def_g;
 
     if (hist_len > 0) {
-        int last_sl = (int)st_mem[11];
-        gamma = clamp(st_mem[28 + last_sl] / max(readRed(8u), 1e-20), 0.15, 2.5);
+        uint last_sl = (uint)st_mem[11];
+        gamma = clamp(st_mem[32u + last_sl] / max(red_buf[8], 1e-20), 0.15, 2.5);
         gain  = 0.7 * gain + 0.3 * gamma;
         st_mem[3] = gain;
     } else {
@@ -523,21 +621,21 @@ void limba_k5_scalar_loop2() {
     }
     st_mem[10] = gamma;
 
-    for (int sl = 0; sl < 6; ++sl) st_mem[40 + sl] = 0.0;
+    for (uint sl = 0u; sl < MAX_M; ++sl) st_mem[48u + sl] = 0.0;
     for (int i = 0; i < hist_len; ++i) {
-        int si = (int)st_mem[16 + i];
-        float yr = gamma * readRed((uint)(28 + si));
+        uint si = (uint)st_mem[16 + i];
+        float yr = gamma * red_buf[34u + si];
         for (int j = 0; j < i; ++j) {
-            int sj = (int)st_mem[16 + j];
-            yr += st_mem[40 + sj] * st_mem[48 + sj * 6 + si];
+            uint sj = (uint)st_mem[16 + j];
+            yr += st_mem[48u + sj] * st_mem[64u + sj * MAX_M + si];
         }
-        st_mem[40 + si] = st_mem[34 + si] - st_mem[22 + si] * yr;
+        st_mem[48u + si] = st_mem[40u + si] - st_mem[24u + si] * yr;
     }
 
-    float g_dot_r = gamma * readRed(7u);
+    float g_dot_r = gamma * red_buf[7];
     for (int k = 0; k < hist_len; ++k) {
-        int sk = (int)st_mem[16 + k];
-        g_dot_r += st_mem[40 + sk] * readRed((uint)(10 + sk));
+        uint sk = (uint)st_mem[16 + k];
+        g_dot_r += st_mem[48u + sk] * red_buf[10u + sk];
     }
     if (g_dot_r <= 0.0) {
         st_mem[12] = 1.0;
@@ -548,7 +646,7 @@ void limba_k5_scalar_loop2() {
 
     st_mem[0] += 1.0;
     st_mem[4]  = st_mem[15];
-    for (uint i = 0u; i < 36u; ++i) red_bits[i] = 0u;
+    for (uint i = 0u; i < RED_SIZE; ++i) red_buf[i] = 0.0;
 }
 
 [numthreads(128, 1, 1)]
@@ -558,11 +656,11 @@ void limba_k6_finish(uint3 gid : SV_DispatchThreadID) {
     if (i >= n) return;
 
     bool free_v = (vert_meta[i].z > 0.5);
-    uint off_ish   = 96u + n;
-    uint off_gmask = 96u + 4u * n;
-    uint off_lastg = 96u + 13u * n;
-    uint off_r0    = 96u + 28u * n;
-    uint off_sbuf  = 96u + 31u * n;
+    uint off_ish   = ST_HDR + n;
+    uint off_gmask = ST_HDR + 4u * n;
+    uint off_lastg = ST_HDR + 13u * n;
+    uint off_r0    = ST_HDR + 28u * n;
+    uint off_sbuf  = ST_HDR + 31u * n;
 
     float3 g = float3(st_mem[off_gmask + 3u * i], st_mem[off_gmask + 3u * i + 1u], st_mem[off_gmask + 3u * i + 2u]);
     float3 u = float3(0.0, 0.0, 0.0);
@@ -581,7 +679,7 @@ void limba_k6_finish(uint3 gid : SV_DispatchThreadID) {
         uint stride = 3u * n;
         for (int k = 0; k < hist_len; ++k) {
             uint sl = (uint)st_mem[16 + k];
-            float nc = -st_mem[40u + sl];
+            float nc = -st_mem[48u + sl];
             uint so = off_sbuf + sl * stride + 3u * i;
             u += nc * float3(st_mem[so], st_mem[so + 1u], st_mem[so + 2u]);
         }

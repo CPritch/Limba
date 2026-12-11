@@ -185,6 +185,121 @@ int main() {
         std::printf("[CUDA Determinism 32x32] 3 runs bit-exact (max_diff=0.0)\n");
     }
 
+    // 1c. Parity at memory_m = LIMBA_MAX_M (8), CSR validation, auto-symmetrization, set_pinned & set_config
+    {
+        int32_t bad_rp[] = {1, 2, 2};
+        int32_t bad_mono[] = {0, 2, 1};
+        int32_t good_rp[] = {0, 1, 1};
+        int32_t nb_d[] = {1, 0};
+        if (limba_cuda_create_from_csr(2, bad_rp, nb_d, nullptr, nullptr) != nullptr ||
+            limba_cuda_create_from_csr(2, bad_mono, nb_d, nullptr, nullptr) != nullptr ||
+            limba_cuda_create_from_csr(2, good_rp, nullptr, nullptr, nullptr) != nullptr) {
+            std::fprintf(stderr, "CUDA CSR VALIDATION FAILED!\n");
+            return 1;
+        }
+
+        // Build asymmetric (upper-triangular) CSR for 10x10 grid and compare vs CPU symmetric at memory_m=8
+        std::vector<int32_t> rp10, nb10, ed10;
+        std::vector<uint8_t> pin10;
+        std::vector<float> ek10;
+        build_grid(10, 10, 80.0f, rp10, nb10, pin10, ed10, ek10);
+        const int n10 = 100;
+        std::vector<int32_t> arp(n10 + 1, 0), anb;
+        for (int i = 0; i < n10; ++i) {
+            for (int e = rp10[i]; e < rp10[i + 1]; ++e) {
+                if (nb10[e] > i) anb.push_back(nb10[e]);
+            }
+            arp[i + 1] = static_cast<int32_t>(anb.size());
+        }
+
+        LimbaConfig m8cfg = limba_default_config();
+        m8cfg.memory_m = LIMBA_MAX_M; // 8
+        m8cfg.max_step = 1.0f;
+
+        auto c8 = limba::Optimizer::from_csr(n10, rp10.data(), nb10.data(), pin10.data(), &m8cfg);
+        LimbaCudaContext* g8 = limba_cuda_create_from_csr(n10, arp.data(), anb.data(), pin10.data(), &m8cfg);
+        if (!g8) {
+            std::fprintf(stderr, "CUDA asymmetric CSR create failed!\n");
+            return 1;
+        }
+        std::vector<float> xc(3 * n10, 0.0f), xg, gc(3 * n10), dc(3 * n10), gg(3 * n10), dg_h(3 * n10);
+        std::mt19937 r8(99);
+        for (int i = 0; i < n10; ++i) if (!pin10[i]) { xc[3*i] = nd(r8); xc[3*i+1] = nd(r8); xc[3*i+2] = nd(r8); }
+        xg = xc;
+        float *bg = nullptr, *bd = nullptr;
+        cudaMalloc(&bg, 3 * n10 * sizeof(float));
+        cudaMalloc(&bd, 3 * n10 * sizeof(float));
+
+        c8.begin_step();
+        limba_cuda_begin_step(g8, 0);
+        for (int it = 0; it < 20; ++it) {
+            if (it == 12) {
+                // Mid-run set_pinned (clears history) + set_config (shrinks memory_m -> 3, tests sanitization)
+                pin10[n10 - 1] = 1;
+                c8.set_pinned(pin10.data());
+                limba_cuda_set_pinned(g8, pin10.data(), 0);
+                LimbaConfig scfg = m8cfg;
+                scfg.memory_m = 3;
+                c8.set_config(scfg);
+                limba_cuda_set_config(g8, &scfg, 0);
+            }
+            eval_quad(n10, ed10, ek10, xc, gc);
+            c8.iterate(gc.data(), nullptr, dc.data());
+            for (int i = 0; i < 3 * n10; ++i) xc[i] += dc[i];
+
+            eval_quad(n10, ed10, ek10, xg, gg);
+            cudaMemcpy(bg, gg.data(), 3 * n10 * sizeof(float), cudaMemcpyHostToDevice);
+            limba_cuda_iterate(g8, bg, nullptr, bd, 0);
+            cudaMemcpy(dg_h.data(), bd, 3 * n10 * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int i = 0; i < 3 * n10; ++i) xg[i] += dg_h[i];
+        }
+        double e2 = 0.0, r2 = 0.0;
+        for (int i = 0; i < 3 * n10; ++i) {
+            double df = xc[i] - xg[i];
+            e2 += df * df; r2 += static_cast<double>(xc[i]) * xc[i];
+        }
+        double rel8 = std::sqrt(e2 / (r2 + 1e-30));
+        std::printf("[CUDA m=8 + asym CSR + set_pinned/set_config] rel_err=%.3e\n", rel8);
+        if (rel8 > 1e-4) {
+            std::fprintf(stderr, "CUDA m=8 / set_pinned / set_config PARITY FAILED!\n");
+            return 1;
+        }
+        cudaFree(bg); cudaFree(bd);
+        limba_cuda_destroy(g8);
+    }
+
+    // 1d. Large-mesh (100,489 verts = 786 blocks) bit-exact determinism test (A13)
+    {
+        std::vector<int32_t> lrp, lnb, led;
+        std::vector<uint8_t> lpin;
+        std::vector<float> lek;
+        build_grid(317, 317, 100.0f, lrp, lnb, lpin, led, lek);
+        const int ln = 317 * 317;
+        std::vector<float> hg(3 * ln);
+        std::mt19937 lrng(17);
+        for (int i = 0; i < 3 * ln; ++i) hg[i] = nd(lrng);
+        std::vector<float> out0(3 * ln), out1(3 * ln);
+        for (int run = 0; run < 2; ++run) {
+            LimbaCudaContext* lctx = limba_cuda_create_from_csr(ln, lrp.data(), lnb.data(), lpin.data(), nullptr);
+            float *bg = nullptr, *bd = nullptr;
+            cudaMalloc(&bg, 3 * ln * sizeof(float));
+            cudaMalloc(&bd, 3 * ln * sizeof(float));
+            cudaMemcpy(bg, hg.data(), 3 * ln * sizeof(float), cudaMemcpyHostToDevice);
+            limba_cuda_begin_step(lctx, 0);
+            for (int it = 0; it < 10; ++it) limba_cuda_iterate(lctx, bg, nullptr, bd, 0);
+            cudaMemcpy(run == 0 ? out0.data() : out1.data(), bd, 3 * ln * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaFree(bg); cudaFree(bd);
+            limba_cuda_destroy(lctx);
+        }
+        float max_diff = 0.0f;
+        for (int i = 0; i < 3 * ln; ++i) max_diff = std::max(max_diff, std::fabs(out0[i] - out1[i]));
+        if (max_diff != 0.0f) {
+            std::fprintf(stderr, "CUDA LARGE-MESH DETERMINISM FAILED: max_diff=%.3e\n", max_diff);
+            return 1;
+        }
+        std::printf("[CUDA Large-Mesh Determinism 100K] 2 runs bit-exact (max_diff=0.0)\n");
+    }
+
     // 2. Native CUDA Microbenchmark at 1,024 / 5,184 / 13,225 vertices (eager & CUDA-Graph!)
     for (int side : {32, 72, 115}) {
         std::vector<int32_t> brp, bnb, bed;

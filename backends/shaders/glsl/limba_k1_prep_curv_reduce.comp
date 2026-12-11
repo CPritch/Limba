@@ -1,6 +1,6 @@
 #version 450
 /*
- * Limba — GLSL 450 Compute Shader: Kernel 1 (Prep, Strain Curvature, Reductions)
+ * Limba — GLSL 450 Compute Shader: Kernel 1 (Prep, Strain Curvature, Per-Group Partials)
  * SPDX-License-Identifier: MIT OR Apache-2.0
  * Copyright (c) 2026 Charles Pritchard (CPritch)
  *
@@ -29,25 +29,13 @@ layout(std430, set = 0, binding = 2) readonly buffer PrevDeltaBuf { float prev_d
 layout(std430, set = 0, binding = 4) readonly buffer TopoBuf      { uint  topo_data[]; };
 layout(std430, set = 0, binding = 5) readonly buffer VertMetaBuf  { vec4  vert_meta[]; };
 layout(std430, set = 0, binding = 6) buffer          StateBuf     { float st_mem[]; };
-layout(std430, set = 0, binding = 7) buffer          RedBuf       { uint  red_bits[]; };
+layout(std430, set = 0, binding = 7) buffer          RedBuf       { float red_buf[]; };
+
+const uint MAX_M    = 8u;
+const uint RED_SIZE = 48u;
+const uint ST_HDR   = 128u;
 
 shared float s_red[128];
-
-void atomicAddFloat(uint idx, float val) {
-    if (val == 0.0) return;
-    uint old_bits = red_bits[idx];
-    uint assumed;
-    do {
-        assumed = old_bits;
-        uint new_bits = floatBitsToUint(uintBitsToFloat(assumed) + val);
-        old_bits = atomicCompSwap(red_bits[idx], assumed, new_bits);
-    } while (old_bits != assumed);
-}
-
-void atomicMaxNonNegFloat(uint idx, float val) {
-    if (val <= 0.0) return;
-    atomicMax(red_bits[idx], floatBitsToUint(val));
-}
 
 float wgReduceSum(float v) {
     uint tid = gl_LocalInvocationID.x;
@@ -74,19 +62,21 @@ float wgReduceMax(float v) {
 void main() {
     uint i = gl_GlobalInvocationID.x;
     uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
     uint n = params.num_vertices;
+    uint num_groups = (n + 127u) / 128u;
     bool valid = (i < n);
     vec4 meta = valid ? vert_meta[i] : vec4(0.0);
     bool free_v = valid && (meta.z > 0.5);
 
-    uint off_den2  = 96u + 2u * n;
-    uint off_y2    = 96u + 3u * n;
-    uint off_gmask = 96u + 4u * n;
-    uint off_umask = 96u + 7u * n;
-    uint off_ycur  = 96u + 10u * n;
-    uint off_lastg = 96u + 13u * n;
-    uint off_sbuf  = 96u + 31u * n;
-    uint off_ybuf  = 96u + 49u * n;
+    uint off_den2  = ST_HDR + 2u * n;
+    uint off_y2    = ST_HDR + 3u * n;
+    uint off_gmask = ST_HDR + 4u * n;
+    uint off_umask = ST_HDR + 7u * n;
+    uint off_ycur  = ST_HDR + 10u * n;
+    uint off_lastg = ST_HDR + 13u * n;
+    uint off_sbuf  = ST_HDR + 31u * n;
+    uint off_ybuf  = ST_HDR + 55u * n;
 
     vec3 g = vec3(0.0);
     if (free_v) {
@@ -102,8 +92,8 @@ void main() {
     float b_gn2  = wgReduceSum(gn2);
     float b_gmax = wgReduceMax(gn2);
     if (tid == 0u) {
-        atomicAddFloat(0u, b_gn2);
-        atomicMaxNonNegFloat(1u, b_gmax);
+        red_buf[RED_SIZE + 0u * num_groups + wg] = b_gn2;
+        red_buf[RED_SIZE + 1u * num_groups + wg] = b_gmax;
     }
 
     bool has_prev = (st_mem[0] > 0.5);
@@ -162,17 +152,17 @@ void main() {
     float r_ug   = wgReduceSum(ug);
     float r_den2 = wgReduceSum(den2);
     if (tid == 0u && has_prev) {
-        atomicAddFloat(2u,  r_u2);
-        atomicAddFloat(3u,  r_y2);
-        atomicAddFloat(4u,  r_sy);
-        atomicAddFloat(5u,  r_den2);
-        atomicAddFloat(6u,  r_y2);
-        atomicAddFloat(34u, r_ug);
+        red_buf[RED_SIZE + 2u  * num_groups + wg] = r_u2;
+        red_buf[RED_SIZE + 3u  * num_groups + wg] = r_y2;
+        red_buf[RED_SIZE + 4u  * num_groups + wg] = r_sy;
+        red_buf[RED_SIZE + 5u  * num_groups + wg] = r_den2;
+        red_buf[RED_SIZE + 6u  * num_groups + wg] = r_y2;
+        red_buf[RED_SIZE + 42u * num_groups + wg] = r_ug;
     }
 
     uint hist_len = has_prev ? uint(st_mem[2]) : 0u;
     uint stride = 3u * n;
-    for (uint k = 0u; k < 6u; ++k) {
+    for (uint k = 0u; k < MAX_M; ++k) {
         bool active_k = (k < hist_len);
         uint sl = active_k ? uint(st_mem[16u + k]) : 0u;
         float d_sg = 0.0, d_sy = 0.0, d_uy = 0.0;
@@ -189,9 +179,9 @@ void main() {
         float b_sy = wgReduceSum(d_sy);
         float b_uy = wgReduceSum(d_uy);
         if (tid == 0u && active_k) {
-            atomicAddFloat(10u + sl, b_sg);
-            atomicAddFloat(16u + sl, b_sy);
-            atomicAddFloat(22u + sl, b_uy);
+            red_buf[RED_SIZE + (10u + sl) * num_groups + wg] = b_sg;
+            red_buf[RED_SIZE + (18u + sl) * num_groups + wg] = b_sy;
+            red_buf[RED_SIZE + (26u + sl) * num_groups + wg] = b_uy;
         }
     }
 }

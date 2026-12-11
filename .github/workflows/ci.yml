@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  cpp:
+    name: C/C++ (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu-gcc
+            os: ubuntu-latest
+            cc: gcc
+            cxx: g++
+            cmake_extra: ""
+          - name: ubuntu-clang
+            os: ubuntu-latest
+            cc: clang
+            cxx: clang++
+            cmake_extra: ""
+          - name: windows-msvc
+            os: windows-latest
+            cc: ""
+            cxx: ""
+            cmake_extra: ""
+          - name: macos-clang
+            os: macos-latest
+            cc: clang
+            cxx: clang++
+            cmake_extra: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: bash
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DLIMBA_BUILD_TESTS=ON \
+            -DLIMBA_BUILD_BENCHMARKS=ON \
+            -DLIMBA_INSTALL=ON \
+            ${{ matrix.cmake_extra }}
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel
+
+      - name: Test (C++ & strict C99)
+        shell: bash
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify CMake install & find_package(limba)
+        shell: bash
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: |
+          cmake --install build --config Release --prefix install_stage
+          mkdir -p consumer_test
+          cat <<'EOF' > consumer_test/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.18)
+          project(limba_consumer LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 17)
+          find_package(limba CONFIG REQUIRED)
+          add_executable(consumer main.cpp)
+          target_link_libraries(consumer PRIVATE limba::limba)
+          EOF
+          cat <<'EOF' > consumer_test/main.cpp
+          #include "limba/limba.hpp"
+          int main() {
+              auto cfg = limba::default_config();
+              int32_t edges[2] = {0, 1};
+              auto opt = limba::Optimizer::from_edges(2, edges, 1, nullptr, &cfg);
+              return opt.num_vertices() == 2 ? 0 : 1;
+          }
+          EOF
+          cmake -S consumer_test -B consumer_build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$PWD/install_stage"
+          cmake --build consumer_build --config Release
+          ./consumer_build/Release/consumer 2>/dev/null || ./consumer_build/consumer
+
+  python-cpu:
+    name: Python package (CPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyTorch CPU and limba package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-deps .
+
+      - name: Test installed package from outside repo root
+        run: |
+          TEST_PATH="$PWD/tests/test_python_cpu.py"
+          cd /tmp
+          python "$TEST_PATH"

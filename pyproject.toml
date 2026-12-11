@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "limba"
+version = "0.2.0"
+description = "Hessian-free graph-preconditioned deformable physics optimizer (PyTorch & Triton backends)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT OR Apache-2.0"}
+authors = [
+    {name = "Charles Pritchard"},
+]
+dependencies = [
+    "torch>=2.0",
+]
+
+[project.optional-dependencies]
+triton = [
+    "triton>=2.1",
+]
+
+[tool.setuptools]
+packages = ["limba"]
+package-dir = {"limba" = "backends/triton"}

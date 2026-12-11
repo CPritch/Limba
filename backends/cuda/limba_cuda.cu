@@ -16,10 +16,34 @@
 
 namespace {
 
-constexpr int kMaxM    = 6;
-constexpr int kRedSize = 36;
-constexpr int kStSize  = 96;
-constexpr int kBlock   = 128;
+constexpr int kMaxM     = LIMBA_MAX_M; // 8 (unified across all backends)
+constexpr int kRedSize  = 48;          // 0..9 scalars, 10..17 Sg, 18..25 Sy, 26..33 uY, 34..41 Yr0, 42 ug
+constexpr int kStSize   = 128;         // 0..15 scalars, 16..23 order, 24..31 rho, 32..39 sy, 40..47 a, 48..55 c, 64..127 gram(8x8)
+constexpr int kBlock    = 128;
+constexpr int kRedBlock = 256;
+
+static_assert(kMaxM == 8, "CUDA state/reduction slot offsets assume LIMBA_MAX_M == 8");
+
+inline float clampf_host(float x, float lo, float hi) noexcept {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+inline LimbaConfig sanitize_config(const LimbaConfig* in_cfg) noexcept {
+    LimbaConfig c = in_cfg ? *in_cfg : limba_default_config();
+    if (c.memory_m < 1) c.memory_m = 1;
+    if (c.memory_m > kMaxM) c.memory_m = kMaxM;
+    c.neumann_w = std::isfinite(c.neumann_w) ? clampf_host(c.neumann_w, 0.0f, 0.99f) : 0.75f;
+    if (!std::isfinite(c.c_strain) || c.c_strain < 0.0f) c.c_strain = 0.0f;
+    if (!std::isfinite(c.lm_damp) || c.lm_damp < 0.0f) c.lm_damp = 0.0f;
+    c.eta_up = std::isfinite(c.eta_up) ? clampf_host(c.eta_up, 0.0f, 1.0f) : 0.55f;
+    c.eta_down = std::isfinite(c.eta_down) ? clampf_host(c.eta_down, 0.0f, 1.0f) : 0.35f;
+    if (!std::isfinite(c.spike_snap) || c.spike_snap < 0.0f) c.spike_snap = 0.0f;
+    if (!std::isfinite(c.cos_min) || c.cos_min < 0.0f) c.cos_min = 0.0f;
+    if (!std::isfinite(c.kink_thresh) || c.kink_thresh <= 1.0f) c.kink_thresh = 2.0f;
+    if (!std::isfinite(c.max_step) || c.max_step < 0.0f) c.max_step = 0.0f;
+    if (!std::isfinite(c.initial_scale) || c.initial_scale <= 0.0f) c.initial_scale = 1e-4f;
+    return c;
+}
 
 __device__ __forceinline__ float block_reduce_sum(float v) {
     __shared__ float smem[32];
@@ -49,6 +73,75 @@ __device__ __forceinline__ float block_reduce_max(float v) {
     return v;
 }
 
+/*
+ * Bit-deterministic parallel single-CTA double-precision sum over a contiguous row
+ * partials[slot * num_blocks + 0..num_blocks-1]. Zero atomics; fixed strided + binary-tree order.
+ */
+__device__ __forceinline__ float cta_reduce_sum_f64(
+    const float* __restrict__ row, int32_t num_blocks, double* smem
+) {
+    double acc = 0.0;
+    for (int b = threadIdx.x; b < num_blocks; b += kRedBlock) {
+        acc += static_cast<double>(row[b]);
+    }
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffff, acc, off);
+    }
+    if (lane == 0) smem[wid] = acc;
+    __syncthreads();
+    double out = 0.0;
+    if (wid == 0) {
+        out = (lane < (kRedBlock >> 5)) ? smem[lane] : 0.0;
+        for (int off = 4; off > 0; off >>= 1) {
+            out += __shfl_down_sync(0xffffffff, out, off);
+        }
+    }
+    __syncthreads();
+    return static_cast<float>(out);
+}
+
+__device__ __forceinline__ float cta_reduce_max_f32(
+    const float* __restrict__ row, int32_t num_blocks, float* smem
+) {
+    float mx = 0.0f;
+    for (int b = threadIdx.x; b < num_blocks; b += kRedBlock) {
+        mx = fmaxf(mx, row[b]);
+    }
+    const int lane = threadIdx.x & 31;
+    const int wid  = threadIdx.x >> 5;
+    for (int off = 16; off > 0; off >>= 1) {
+        mx = fmaxf(mx, __shfl_down_sync(0xffffffff, mx, off));
+    }
+    if (lane == 0) smem[wid] = mx;
+    __syncthreads();
+    float out = 0.0f;
+    if (wid == 0) {
+        out = (lane < (kRedBlock >> 5)) ? smem[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            out = fmaxf(out, __shfl_down_sync(0xffffffff, out, off));
+        }
+    }
+    __syncthreads();
+    return out;
+}
+
+__global__ void k_reset_all(
+    float* h, float* last_g, float* last_p, float* st, float* red, int32_t n, float init_gain
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        h[i] = 1.0f;
+        last_g[3 * i + 0] = 0.0f; last_g[3 * i + 1] = 0.0f; last_g[3 * i + 2] = 0.0f;
+        last_p[3 * i + 0] = 0.0f; last_p[3 * i + 1] = 0.0f; last_p[3 * i + 2] = 0.0f;
+    }
+    if (blockIdx.x == 0) {
+        if (threadIdx.x < kStSize) st[threadIdx.x] = (threadIdx.x == 3) ? init_gain : 0.0f;
+        if (threadIdx.x < kRedSize) red[threadIdx.x] = 0.0f;
+    }
+}
+
 __global__ void k_begin_step(float* st, float* red) {
     if (threadIdx.x == 0) {
         st[0] = 0.0f; // step_iter
@@ -56,6 +149,14 @@ __global__ void k_begin_step(float* st, float* red) {
         st[4] = 0.0f; // g_prev_norm
     }
     if (threadIdx.x < kRedSize) red[threadIdx.x] = 0.0f;
+}
+
+__global__ void k_clamp_history(float* st, int32_t max_m) {
+    if (threadIdx.x == 0) {
+        if (static_cast<int>(st[2]) > max_m) {
+            st[2] = 0.0f;
+        }
+    }
 }
 
 __global__ void k1_prep_curv_reduce(
@@ -81,7 +182,8 @@ __global__ void k1_prep_curv_reduce(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const bool valid = (i < n);
     const bool free_v = valid && (pin[i] == 0);
-    float* b_part = partials + static_cast<size_t>(blockIdx.x) * kRedSize;
+    const size_t nb = static_cast<size_t>(gridDim.x);
+    const size_t bid = static_cast<size_t>(blockIdx.x);
 
     float gx = 0.0f, gy = 0.0f, gz = 0.0f;
     if (free_v) {
@@ -99,8 +201,8 @@ __global__ void k1_prep_curv_reduce(
     const float b_gn2 = block_reduce_sum(gn2);
     const float b_gmax = block_reduce_max(gn2);
     if (threadIdx.x == 0) {
-        b_part[0] = b_gn2;
-        b_part[1] = b_gmax;
+        partials[0u * nb + bid] = b_gn2;
+        partials[1u * nb + bid] = b_gmax;
     }
 
     if (st[0] <= 0.5f) return;
@@ -154,12 +256,12 @@ __global__ void k1_prep_curv_reduce(
     const float r_ug   = block_reduce_sum(ug);
     const float r_den2 = block_reduce_sum(den2);
     if (threadIdx.x == 0) {
-        b_part[2] = r_u2;
-        b_part[3] = r_y2;
-        b_part[4] = r_sy;
-        b_part[5] = r_den2;
-        b_part[6] = r_y2;
-        b_part[34] = r_ug;
+        partials[2u * nb + bid] = r_u2;
+        partials[3u * nb + bid] = r_y2;
+        partials[4u * nb + bid] = r_sy;
+        partials[5u * nb + bid] = r_den2;
+        partials[6u * nb + bid] = r_y2;
+        partials[42u * nb + bid] = r_ug;
     }
 
     const int hist_len = static_cast<int>(st[2]);
@@ -178,9 +280,9 @@ __global__ void k1_prep_curv_reduce(
         const float b_sy = block_reduce_sum(d_sy);
         const float b_uy = block_reduce_sum(d_uy);
         if (threadIdx.x == 0) {
-            b_part[10 + sl] = b_sg;
-            b_part[16 + sl] = b_sy;
-            b_part[22 + sl] = b_uy;
+            partials[static_cast<size_t>(10 + sl) * nb + bid] = b_sg;
+            partials[static_cast<size_t>(18 + sl) * nb + bid] = b_sy;
+            partials[static_cast<size_t>(26 + sl) * nb + bid] = b_uy;
         }
     }
 }
@@ -190,57 +292,53 @@ __global__ void k2_scalar_loop1(
     int32_t mem_m, float lm_damp, float cos_min, float kink_thresh,
     float max_step, float init_scale
 ) {
-    if (threadIdx.x != 0) return;
+    __shared__ double smem_d[kRedBlock >> 5];
+    __shared__ float  smem_f[kRedBlock >> 5];
 
     const float step_iter = st[0];
-    const float has_h = st[1];
     int hist_len = static_cast<int>(st[2]);
-    const float g_prev_norm = st[4];
+    const size_t nb = static_cast<size_t>(num_blocks);
 
-    // Deterministic double-precision reduction across blocks in strict ascending order (zero atomics!)
-    double acc0 = 0.0;
-    float max1 = 0.0f;
-    for (int b = 0; b < num_blocks; ++b) {
-        const float* bp = partials + static_cast<size_t>(b) * kRedSize;
-        acc0 += static_cast<double>(bp[0]);
-        if (bp[1] > max1) max1 = bp[1];
+    // Parallel coalesced bit-deterministic reductions across all 256 threads
+    const float r0 = cta_reduce_sum_f64(partials + 0u * nb, num_blocks, smem_d);
+    const float r1 = cta_reduce_max_f32(partials + 1u * nb, num_blocks, smem_f);
+    if (threadIdx.x == 0) {
+        red[0] = r0;
+        red[1] = r1;
     }
-    red[0] = static_cast<float>(acc0);
-    red[1] = max1;
 
     if (step_iter > 0.5f) {
-        double a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a34 = 0.0;
-        for (int b = 0; b < num_blocks; ++b) {
-            const float* bp = partials + static_cast<size_t>(b) * kRedSize;
-            a2 += static_cast<double>(bp[2]);
-            a3 += static_cast<double>(bp[3]);
-            a4 += static_cast<double>(bp[4]);
-            a5 += static_cast<double>(bp[5]);
-            a6 += static_cast<double>(bp[6]);
-            a34 += static_cast<double>(bp[34]);
+        const float r2  = cta_reduce_sum_f64(partials + 2u * nb, num_blocks, smem_d);
+        const float r3  = cta_reduce_sum_f64(partials + 3u * nb, num_blocks, smem_d);
+        const float r4  = cta_reduce_sum_f64(partials + 4u * nb, num_blocks, smem_d);
+        const float r5  = cta_reduce_sum_f64(partials + 5u * nb, num_blocks, smem_d);
+        const float r6  = cta_reduce_sum_f64(partials + 6u * nb, num_blocks, smem_d);
+        const float r42 = cta_reduce_sum_f64(partials + 42u * nb, num_blocks, smem_d);
+        if (threadIdx.x == 0) {
+            red[2]  = r2;
+            red[3]  = r3;
+            red[4]  = r4;
+            red[5]  = r5;
+            red[6]  = r6;
+            red[42] = r42;
         }
-        red[2] = static_cast<float>(a2);
-        red[3] = static_cast<float>(a3);
-        red[4] = static_cast<float>(a4);
-        red[5] = static_cast<float>(a5);
-        red[6] = static_cast<float>(a6);
-        red[34] = static_cast<float>(a34);
-
         for (int k = 0; k < hist_len; ++k) {
             const int sl = static_cast<int>(st[16 + k]);
-            double asg = 0.0, asy = 0.0, auy = 0.0;
-            for (int b = 0; b < num_blocks; ++b) {
-                const float* bp = partials + static_cast<size_t>(b) * kRedSize;
-                asg += static_cast<double>(bp[10 + sl]);
-                asy += static_cast<double>(bp[16 + sl]);
-                auy += static_cast<double>(bp[22 + sl]);
+            const float rsg = cta_reduce_sum_f64(partials + static_cast<size_t>(10 + sl) * nb, num_blocks, smem_d);
+            const float rsy = cta_reduce_sum_f64(partials + static_cast<size_t>(18 + sl) * nb, num_blocks, smem_d);
+            const float ruy = cta_reduce_sum_f64(partials + static_cast<size_t>(26 + sl) * nb, num_blocks, smem_d);
+            if (threadIdx.x == 0) {
+                red[10 + sl] = rsg;
+                red[18 + sl] = rsy;
+                red[26 + sl] = ruy;
             }
-            red[10 + sl] = static_cast<float>(asg);
-            red[16 + sl] = static_cast<float>(asy);
-            red[22 + sl] = static_cast<float>(auy);
         }
     }
 
+    if (threadIdx.x != 0) return;
+
+    const float has_h = st[1];
+    const float g_prev_norm = st[4];
     const float g_norm = sqrtf(fmaxf(red[0], 0.0f));
     const float g_vmax = sqrtf(fmaxf(red[1], 0.0f));
     st[15] = g_norm;
@@ -262,7 +360,7 @@ __global__ void k2_scalar_loop1(
     int write_slot = -1;
     float kink = 0.0f;
     float update_curv = 0.0f;
-    for (int sl = 0; sl < kMaxM; ++sl) st[34 + sl] = 0.0f;
+    for (int sl = 0; sl < kMaxM; ++sl) st[40 + sl] = 0.0f;
 
     if (step_iter > 0.5f) {
         const float u_norm = sqrtf(fmaxf(red[2], 0.0f));
@@ -295,15 +393,15 @@ __global__ void k2_scalar_loop1(
                     st[16 + mem_m - 1] = static_cast<float>(new_slot);
                 }
                 write_slot = new_slot;
-                st[22 + new_slot] = 1.0f / (sy + lm_damp * un_yn + 1e-12f);
-                st[28 + new_slot] = sy;
-                red[10 + new_slot] = red[34]; // u . g
+                st[24 + new_slot] = 1.0f / (sy + lm_damp * un_yn + 1e-12f);
+                st[32 + new_slot] = sy;
+                red[10 + new_slot] = red[42]; // u . g
 
-                st[48 + new_slot * 6 + new_slot] = sy;
+                st[64 + new_slot * kMaxM + new_slot] = sy;
                 for (int k = 0; k < hist_len - 1; ++k) {
                     const int os = static_cast<int>(st[16 + k]);
-                    st[48 + os * 6 + new_slot] = red[16 + os];
-                    st[48 + new_slot * 6 + os] = red[22 + os];
+                    st[64 + os * kMaxM + new_slot] = red[18 + os];
+                    st[64 + new_slot * kMaxM + os] = red[26 + os];
                 }
             } else {
                 hist_len = 0;
@@ -323,13 +421,13 @@ __global__ void k2_scalar_loop1(
         float sq = red[10 + si];
         for (int j = i + 1; j < hist_len; ++j) {
             const int sj = static_cast<int>(st[16 + j]);
-            sq -= st[34 + sj] * st[48 + si * 6 + sj];
+            sq -= st[40 + sj] * st[64 + si * kMaxM + sj];
         }
-        st[34 + si] = st[22 + si] * sq;
+        st[40 + si] = st[24 + si] * sq;
     }
 
     red[7] = 0.0f; red[8] = 0.0f; red[9] = 0.0f;
-    for (int sl = 0; sl < kMaxM; ++sl) red[28 + sl] = 0.0f;
+    for (int sl = 0; sl < kMaxM; ++sl) red[34 + sl] = 0.0f;
 }
 
 __global__ void k3_curv_and_whiten(
@@ -389,7 +487,7 @@ __global__ void k3_curv_and_whiten(
     const int hist_len = static_cast<int>(st[2]);
     for (int k = 0; k < hist_len; ++k) {
         const int sl = static_cast<int>(st[16 + k]);
-        const float ak = st[34 + sl];
+        const float ak = st[40 + sl];
         const float* yk = y_buf + static_cast<size_t>(sl) * stride;
         qx -= ak * yk[3 * i + 0];
         qy -= ak * yk[3 * i + 1];
@@ -431,6 +529,8 @@ __global__ void k4_neumann_reduce(
     const bool valid = (i < n);
     const int hist_len = static_cast<int>(st[2]);
     const int last_sl  = static_cast<int>(st[11]);
+    const size_t nb = static_cast<size_t>(gridDim.x);
+    const size_t bid = static_cast<size_t>(blockIdx.x);
 
     float r0x = 0.0f, r0y = 0.0f, r0z = 0.0f;
     float hyx = 0.0f, hyy = 0.0f, hyz = 0.0f;
@@ -461,17 +561,16 @@ __global__ void k4_neumann_reduce(
         }
     }
 
-    float* b_part = partials + static_cast<size_t>(blockIdx.x) * kRedSize;
     const float gr = valid ? (g_mask[3 * i + 0] * r0x + g_mask[3 * i + 1] * r0y + g_mask[3 * i + 2] * r0z) : 0.0f;
     const float b_gr = block_reduce_sum(gr);
-    if (threadIdx.x == 0) b_part[7] = b_gr;
+    if (threadIdx.x == 0) partials[7u * nb + bid] = b_gr;
 
     const size_t stride = static_cast<size_t>(n) * 3u;
     if (last_sl >= 0) {
         const float* yl = y_buf + static_cast<size_t>(last_sl) * stride;
         const float yhy = valid ? (yl[3 * i + 0] * hyx + yl[3 * i + 1] * hyy + yl[3 * i + 2] * hyz) : 0.0f;
         const float b_yhy = block_reduce_sum(yhy);
-        if (threadIdx.x == 0) b_part[8] = b_yhy;
+        if (threadIdx.x == 0) partials[8u * nb + bid] = b_yhy;
     }
 
     for (int k = 0; k < hist_len; ++k) {
@@ -479,44 +578,47 @@ __global__ void k4_neumann_reduce(
         const float* yk = y_buf + static_cast<size_t>(sl) * stride;
         const float yr = valid ? (yk[3 * i + 0] * r0x + yk[3 * i + 1] * r0y + yk[3 * i + 2] * r0z) : 0.0f;
         const float b_yr = block_reduce_sum(yr);
-        if (threadIdx.x == 0) b_part[28 + sl] = b_yr;
+        if (threadIdx.x == 0) partials[static_cast<size_t>(34 + sl) * nb + bid] = b_yr;
     }
 }
 
-__global__ void k5_scalar_loop2(float* st, float* red, const float* __restrict__ partials, int32_t num_blocks, float w_neu) {
-    if (threadIdx.x != 0) return;
+__global__ void k5_scalar_loop2(
+    float* st, float* red, const float* __restrict__ partials, int32_t num_blocks, float w_neu
+) {
+    __shared__ double smem_d[kRedBlock >> 5];
+
     if (st[8] > 0.5f) {
-        for (int i = 0; i < kRedSize; ++i) red[i] = 0.0f;
+        if (threadIdx.x < kRedSize) red[threadIdx.x] = 0.0f;
         return;
     }
-    if (st[13] > 0.5f) st[1] = 1.0f;
 
     const int hist_len = static_cast<int>(st[2]);
     const int last_sl_r = static_cast<int>(st[11]);
+    const size_t nb = static_cast<size_t>(num_blocks);
 
-    // Deterministic double-precision reduction across blocks in ascending order (zero atomics!)
-    double a7 = 0.0, a8 = 0.0;
-    for (int b = 0; b < num_blocks; ++b) {
-        const float* bp = partials + static_cast<size_t>(b) * kRedSize;
-        a7 += static_cast<double>(bp[7]);
-        if (last_sl_r >= 0) a8 += static_cast<double>(bp[8]);
+    // Parallel coalesced bit-deterministic reductions across all 256 threads
+    const float r7 = cta_reduce_sum_f64(partials + 7u * nb, num_blocks, smem_d);
+    if (threadIdx.x == 0) red[7] = r7;
+    if (last_sl_r >= 0) {
+        const float r8 = cta_reduce_sum_f64(partials + 8u * nb, num_blocks, smem_d);
+        if (threadIdx.x == 0) red[8] = r8;
     }
-    red[7] = static_cast<float>(a7);
-    if (last_sl_r >= 0) red[8] = static_cast<float>(a8);
     for (int k = 0; k < hist_len; ++k) {
         const int sl = static_cast<int>(st[16 + k]);
-        double ayr = 0.0;
-        for (int b = 0; b < num_blocks; ++b) {
-            ayr += static_cast<double>(partials[static_cast<size_t>(b) * kRedSize + 28 + sl]);
-        }
-        red[28 + sl] = static_cast<float>(ayr);
+        const float ryr = cta_reduce_sum_f64(partials + static_cast<size_t>(34 + sl) * nb, num_blocks, smem_d);
+        if (threadIdx.x == 0) red[34 + sl] = ryr;
     }
+
+    if (threadIdx.x != 0) return;
+
+    if (st[13] > 0.5f) st[1] = 1.0f;
+
     float gain = st[3];
     const float def_g = 1.0f / (1.0f + w_neu);
     float gamma = def_g;
     if (hist_len > 0) {
         const int last_sl = static_cast<int>(st[11]);
-        gamma = fminf(fmaxf(st[28 + last_sl] / fmaxf(red[8], 1e-20f), 0.15f), 2.5f);
+        gamma = fminf(fmaxf(st[32 + last_sl] / fmaxf(red[8], 1e-20f), 0.15f), 2.5f);
         gain = 0.7f * gain + 0.3f * gamma;
         st[3] = gain;
     } else {
@@ -524,21 +626,21 @@ __global__ void k5_scalar_loop2(float* st, float* red, const float* __restrict__
     }
     st[10] = gamma;
 
-    for (int sl = 0; sl < kMaxM; ++sl) st[40 + sl] = 0.0f;
+    for (int sl = 0; sl < kMaxM; ++sl) st[48 + sl] = 0.0f;
     for (int i = 0; i < hist_len; ++i) {
         const int si = static_cast<int>(st[16 + i]);
-        float yr = gamma * red[28 + si];
+        float yr = gamma * red[34 + si];
         for (int j = 0; j < i; ++j) {
             const int sj = static_cast<int>(st[16 + j]);
-            yr += st[40 + sj] * st[48 + sj * 6 + si];
+            yr += st[48 + sj] * st[64 + sj * kMaxM + si];
         }
-        st[40 + si] = st[34 + si] - st[22 + si] * yr;
+        st[48 + si] = st[40 + si] - st[24 + si] * yr;
     }
 
     float g_dot_r = gamma * red[7];
     for (int k = 0; k < hist_len; ++k) {
         const int sk = static_cast<int>(st[16 + k]);
-        g_dot_r += st[40 + sk] * red[10 + sk];
+        g_dot_r += st[48 + sk] * red[10 + sk];
     }
     if (g_dot_r <= 0.0f) {
         st[12] = 1.0f;
@@ -586,7 +688,7 @@ __global__ void k6_finish(
         const size_t stride = static_cast<size_t>(n) * 3u;
         for (int k = 0; k < hist_len; ++k) {
             const int sl = static_cast<int>(st[16 + k]);
-            const float nc = -st[40 + sl];
+            const float nc = -st[48 + sl];
             const float* sk = s_buf + static_cast<size_t>(sl) * stride;
             ux += nc * sk[3 * i + 0]; uy += nc * sk[3 * i + 1]; uz += nc * sk[3 * i + 2];
         }
@@ -640,6 +742,14 @@ struct LimbaCudaContext {
     int32_t num_blocks = 1;
 };
 
+#define LIMBA_CUDA_TRY(call)             \
+    do {                                 \
+        if ((call) != cudaSuccess) {     \
+            limba_cuda_destroy(ctx);     \
+            return nullptr;              \
+        }                                \
+    } while (0)
+
 extern "C" {
 
 LimbaCudaContext* limba_cuda_create_from_csr(
@@ -650,71 +760,99 @@ LimbaCudaContext* limba_cuda_create_from_csr(
     const LimbaConfig* cfg
 ) {
     if (num_vertices <= 0 || !row_ptr_host) return nullptr;
-    auto* ctx = new LimbaCudaContext();
-    ctx->n = num_vertices;
-    ctx->cfg = cfg ? *cfg : limba_default_config();
-    if (ctx->cfg.memory_m > kMaxM) ctx->cfg.memory_m = kMaxM;
-
-    std::vector<int32_t> rp(static_cast<size_t>(num_vertices) + 1u, 0), nb, tmp;
+    if (row_ptr_host[0] != 0) return nullptr;
     for (int32_t i = 0; i < num_vertices; ++i) {
-        tmp.clear();
-        for (int32_t e = row_ptr_host[i]; e < row_ptr_host[i + 1]; ++e) {
-            const int32_t j = neighbors_host[e];
-            if (j >= 0 && j < num_vertices && j != i) tmp.push_back(j);
+        if (row_ptr_host[i] < 0 || row_ptr_host[i + 1] < row_ptr_host[i]) {
+            return nullptr;
         }
-        std::sort(tmp.begin(), tmp.end());
-        tmp.erase(std::unique(tmp.begin(), tmp.end()), tmp.end());
-        nb.insert(nb.end(), tmp.begin(), tmp.end());
-        rp[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(nb.size());
     }
+    const int32_t nnz = row_ptr_host[num_vertices];
+    if (nnz > 0 && !neighbors_host) return nullptr;
 
-    std::vector<float> ids(num_vertices), isd(num_vertices);
-    std::vector<uint8_t> pin(num_vertices, 0);
-    for (int32_t i = 0; i < num_vertices; ++i) {
-        const int32_t d = rp[i + 1] - rp[i];
-        ids[i] = 1.0f / static_cast<float>(d + 1);
-        isd[i] = (d > 0) ? (1.0f / std::sqrt(static_cast<float>(d))) : 0.0f;
-        if (pinned_mask_host) pin[i] = pinned_mask_host[i] ? 1 : 0;
+    LimbaCudaContext* ctx = nullptr;
+    try {
+        ctx = new LimbaCudaContext();
+        ctx->n = num_vertices;
+        ctx->cfg = sanitize_config(cfg);
+
+        /* Symmetrize, strip self-loops, and deduplicate so H_0 is always strictly SPD. */
+        std::vector<std::vector<int32_t>> adj(static_cast<size_t>(num_vertices));
+        for (int32_t i = 0; i < num_vertices; ++i) {
+            const int32_t beg = row_ptr_host[i];
+            const int32_t end = row_ptr_host[i + 1];
+            for (int32_t e = beg; e < end; ++e) {
+                const int32_t j = neighbors_host[e];
+                if (j >= 0 && j < num_vertices && j != i) {
+                    adj[static_cast<size_t>(i)].push_back(j);
+                    adj[static_cast<size_t>(j)].push_back(i);
+                }
+            }
+        }
+
+        std::vector<int32_t> rp(static_cast<size_t>(num_vertices) + 1u, 0), nb;
+        nb.reserve(static_cast<size_t>(nnz));
+        for (int32_t i = 0; i < num_vertices; ++i) {
+            auto& row = adj[static_cast<size_t>(i)];
+            std::sort(row.begin(), row.end());
+            row.erase(std::unique(row.begin(), row.end()), row.end());
+            nb.insert(nb.end(), row.begin(), row.end());
+            rp[static_cast<size_t>(i) + 1u] = static_cast<int32_t>(nb.size());
+        }
+
+        std::vector<float> ids(static_cast<size_t>(num_vertices));
+        std::vector<float> isd(static_cast<size_t>(num_vertices));
+        std::vector<uint8_t> pin(static_cast<size_t>(num_vertices), 0);
+        for (int32_t i = 0; i < num_vertices; ++i) {
+            const int32_t d = rp[static_cast<size_t>(i) + 1u] - rp[static_cast<size_t>(i)];
+            ids[static_cast<size_t>(i)] = 1.0f / static_cast<float>(d + 1);
+            isd[static_cast<size_t>(i)] = (d > 0) ? (1.0f / std::sqrt(static_cast<float>(d))) : 0.0f;
+            if (pinned_mask_host) pin[static_cast<size_t>(i)] = pinned_mask_host[i] ? 1 : 0;
+        }
+
+        const size_t n1 = static_cast<size_t>(num_vertices);
+        const size_t n3 = 3u * n1;
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_row_ptr, (n1 + 1u) * sizeof(int32_t)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_neighbors, std::max<size_t>(nb.size(), 1u) * sizeof(int32_t)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_pin, n1 * sizeof(uint8_t)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_inv_deg_self, n1 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_inv_sqrt_off_deg, n1 * sizeof(float)));
+
+        LIMBA_CUDA_TRY(cudaMemcpy(ctx->d_row_ptr, rp.data(), (n1 + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice));
+        if (!nb.empty()) {
+            LIMBA_CUDA_TRY(cudaMemcpy(ctx->d_neighbors, nb.data(), nb.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+        LIMBA_CUDA_TRY(cudaMemcpy(ctx->d_pin, pin.data(), n1 * sizeof(uint8_t), cudaMemcpyHostToDevice));
+        LIMBA_CUDA_TRY(cudaMemcpy(ctx->d_inv_deg_self, ids.data(), n1 * sizeof(float), cudaMemcpyHostToDevice));
+        LIMBA_CUDA_TRY(cudaMemcpy(ctx->d_inv_sqrt_off_deg, isd.data(), n1 * sizeof(float), cudaMemcpyHostToDevice));
+
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_h, n1 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_ish, n1 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_den2, n1 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_y2, n1 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_s_buf, static_cast<size_t>(kMaxM) * n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_y_buf, static_cast<size_t>(kMaxM) * n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_g_mask, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_u_mask, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_y_cur, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_last_g, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_last_p, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_wq, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_qself, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_wyl, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_ylself, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_r0, n3 * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_st, kStSize * sizeof(float)));
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_red, kRedSize * sizeof(float)));
+        ctx->num_blocks = (num_vertices + kBlock - 1) / kBlock;
+        LIMBA_CUDA_TRY(cudaMalloc(&ctx->d_partials, static_cast<size_t>(kRedSize) * static_cast<size_t>(ctx->num_blocks) * sizeof(float)));
+
+        limba_cuda_reset_all(ctx, 0);
+        LIMBA_CUDA_TRY(cudaDeviceSynchronize());
+        return ctx;
+    } catch (...) {
+        limba_cuda_destroy(ctx);
+        return nullptr;
     }
-
-    const size_t n1 = static_cast<size_t>(num_vertices);
-    const size_t n3 = 3u * n1;
-    cudaMalloc(&ctx->d_row_ptr, (n1 + 1u) * sizeof(int32_t));
-    cudaMalloc(&ctx->d_neighbors, std::max<size_t>(nb.size(), 1u) * sizeof(int32_t));
-    cudaMalloc(&ctx->d_pin, n1 * sizeof(uint8_t));
-    cudaMalloc(&ctx->d_inv_deg_self, n1 * sizeof(float));
-    cudaMalloc(&ctx->d_inv_sqrt_off_deg, n1 * sizeof(float));
-
-    cudaMemcpy(ctx->d_row_ptr, rp.data(), (n1 + 1u) * sizeof(int32_t), cudaMemcpyHostToDevice);
-    if (!nb.empty()) cudaMemcpy(ctx->d_neighbors, nb.data(), nb.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_pin, pin.data(), n1 * sizeof(uint8_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_inv_deg_self, ids.data(), n1 * sizeof(float), cudaMemcpyHostToDevice);
-    cudaMemcpy(ctx->d_inv_sqrt_off_deg, isd.data(), n1 * sizeof(float), cudaMemcpyHostToDevice);
-
-    cudaMalloc(&ctx->d_h, n1 * sizeof(float));
-    cudaMalloc(&ctx->d_ish, n1 * sizeof(float));
-    cudaMalloc(&ctx->d_den2, n1 * sizeof(float));
-    cudaMalloc(&ctx->d_y2, n1 * sizeof(float));
-    cudaMalloc(&ctx->d_s_buf, static_cast<size_t>(kMaxM) * n3 * sizeof(float));
-    cudaMalloc(&ctx->d_y_buf, static_cast<size_t>(kMaxM) * n3 * sizeof(float));
-    cudaMalloc(&ctx->d_g_mask, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_u_mask, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_y_cur, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_last_g, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_last_p, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_wq, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_qself, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_wyl, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_ylself, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_r0, n3 * sizeof(float));
-    cudaMalloc(&ctx->d_st, kStSize * sizeof(float));
-    cudaMalloc(&ctx->d_red, kRedSize * sizeof(float));
-    ctx->num_blocks = (num_vertices + kBlock - 1) / kBlock;
-    cudaMalloc(&ctx->d_partials, static_cast<size_t>(ctx->num_blocks) * kRedSize * sizeof(float));
-
-    limba_cuda_reset_all(ctx, 0);
-    cudaDeviceSynchronize();
-    return ctx;
 }
 
 void limba_cuda_destroy(LimbaCudaContext* ctx) {
@@ -730,16 +868,51 @@ void limba_cuda_destroy(LimbaCudaContext* ctx) {
     delete ctx;
 }
 
+void limba_cuda_set_pinned(
+    LimbaCudaContext* ctx,
+    const uint8_t*    pinned_mask_host,
+    cudaStream_t      stream
+) {
+    if (!ctx) return;
+    const size_t n1 = static_cast<size_t>(ctx->n);
+    if (!pinned_mask_host) {
+        cudaMemsetAsync(ctx->d_pin, 0, n1 * sizeof(uint8_t), stream);
+    } else {
+        try {
+            std::vector<uint8_t> pin(n1, 0);
+            for (int32_t i = 0; i < ctx->n; ++i) {
+                pin[static_cast<size_t>(i)] = pinned_mask_host[i] ? 1 : 0;
+            }
+            cudaMemcpyAsync(ctx->d_pin, pin.data(), n1 * sizeof(uint8_t), cudaMemcpyHostToDevice, stream);
+            cudaStreamSynchronize(stream);
+        } catch (...) {
+            return;
+        }
+    }
+    /* Clear L-BFGS history and per-step state so changed pin mask cannot poison pairs. */
+    k_begin_step<<<1, 64, 0, stream>>>(ctx->d_st, ctx->d_red);
+}
+
+void limba_cuda_set_config(
+    LimbaCudaContext*  ctx,
+    const LimbaConfig* cfg,
+    cudaStream_t       stream
+) {
+    if (!ctx) return;
+    const int32_t prev_m = ctx->cfg.memory_m;
+    ctx->cfg = sanitize_config(cfg);
+    if (ctx->cfg.memory_m < prev_m) {
+        k_clamp_history<<<1, 1, 0, stream>>>(ctx->d_st, ctx->cfg.memory_m);
+    }
+}
+
 void limba_cuda_reset_all(LimbaCudaContext* ctx, cudaStream_t stream) {
     if (!ctx) return;
-    std::vector<float> ones(ctx->n, 1.0f);
-    std::vector<float> st_init(kStSize, 0.0f);
-    st_init[3] = 1.0f / (1.0f + ctx->cfg.neumann_w);
-    cudaMemcpyAsync(ctx->d_h, ones.data(), ctx->n * sizeof(float), cudaMemcpyHostToDevice, stream);
-    cudaMemsetAsync(ctx->d_last_g, 0, 3u * ctx->n * sizeof(float), stream);
-    cudaMemsetAsync(ctx->d_last_p, 0, 3u * ctx->n * sizeof(float), stream);
-    cudaMemcpyAsync(ctx->d_st, st_init.data(), kStSize * sizeof(float), cudaMemcpyHostToDevice, stream);
-    cudaMemsetAsync(ctx->d_red, 0, kRedSize * sizeof(float), stream);
+    const int grid = (ctx->n + kBlock - 1) / kBlock;
+    const float init_gain = 1.0f / (1.0f + ctx->cfg.neumann_w);
+    k_reset_all<<<grid, kBlock, 0, stream>>>(
+        ctx->d_h, ctx->d_last_g, ctx->d_last_p, ctx->d_st, ctx->d_red, ctx->n, init_gain
+    );
 }
 
 void limba_cuda_begin_step(LimbaCudaContext* ctx, cudaStream_t stream) {
@@ -765,7 +938,7 @@ void limba_cuda_iterate(
         ctx->d_g_mask, ctx->d_u_mask, ctx->d_y_cur, ctx->d_den2, ctx->d_y2,
         ctx->d_st, ctx->d_partials, ctx->n, ctx->cfg.c_strain
     );
-    k2_scalar_loop1<<<1, 1, 0, stream>>>(
+    k2_scalar_loop1<<<1, kRedBlock, 0, stream>>>(
         ctx->d_st, ctx->d_red, ctx->d_partials, grid, ctx->n,
         ctx->cfg.memory_m, ctx->cfg.lm_damp, ctx->cfg.cos_min, ctx->cfg.kink_thresh,
         ctx->cfg.max_step, ctx->cfg.initial_scale
@@ -783,7 +956,7 @@ void limba_cuda_iterate(
         ctx->d_row_ptr, ctx->d_neighbors, ctx->d_y_buf,
         ctx->d_r0, ctx->d_st, ctx->d_partials, ctx->n, ctx->cfg.neumann_w
     );
-    k5_scalar_loop2<<<1, 1, 0, stream>>>(ctx->d_st, ctx->d_red, ctx->d_partials, grid, ctx->cfg.neumann_w);
+    k5_scalar_loop2<<<1, kRedBlock, 0, stream>>>(ctx->d_st, ctx->d_red, ctx->d_partials, grid, ctx->cfg.neumann_w);
     k6_finish<<<grid, kBlock, 0, stream>>>(
         ctx->d_g_mask, ctx->d_r0, ctx->d_ish, ctx->d_s_buf, ctx->d_pin,
         d_out_delta_xyz, ctx->d_last_g, ctx->d_last_p, ctx->d_st,

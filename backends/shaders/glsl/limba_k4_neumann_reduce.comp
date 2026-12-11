@@ -1,6 +1,6 @@
 #version 450
 /*
- * Limba — GLSL 450 Compute Shader: Kernel 4 (Whitened Symmetric Neumann Gather + Reductions)
+ * Limba — GLSL 450 Compute Shader: Kernel 4 (Whitened Symmetric Neumann Gather + Per-Group Partials)
  * SPDX-License-Identifier: MIT OR Apache-2.0
  * Copyright (c) 2026 Charles Pritchard (CPritch)
  *
@@ -27,20 +27,13 @@ layout(std140, set = 0, binding = 0) uniform LimbaParams {
 layout(std430, set = 0, binding = 4) readonly buffer TopoBuf     { uint  topo_data[]; };
 layout(std430, set = 0, binding = 5) readonly buffer VertMetaBuf { vec4  vert_meta[]; };
 layout(std430, set = 0, binding = 6) buffer          StateBuf    { float st_mem[]; };
-layout(std430, set = 0, binding = 7) buffer          RedBuf      { uint  red_bits[]; };
+layout(std430, set = 0, binding = 7) buffer          RedBuf      { float red_buf[]; };
+
+const uint MAX_M    = 8u;
+const uint RED_SIZE = 48u;
+const uint ST_HDR   = 128u;
 
 shared float s_red[128];
-
-void atomicAddFloat(uint idx, float val) {
-    if (val == 0.0) return;
-    uint old_bits = red_bits[idx];
-    uint assumed;
-    do {
-        assumed = old_bits;
-        uint new_bits = floatBitsToUint(uintBitsToFloat(assumed) + val);
-        old_bits = atomicCompSwap(red_bits[idx], assumed, new_bits);
-    } while (old_bits != assumed);
-}
 
 float wgReduceSum(float v) {
     uint tid = gl_LocalInvocationID.x;
@@ -57,17 +50,19 @@ void main() {
     bool active_step = (st_mem[8] <= 0.5);
     uint i = gl_GlobalInvocationID.x;
     uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
     uint n = params.num_vertices;
+    uint num_groups = (n + 127u) / 128u;
     bool valid = active_step && (i < n);
 
-    uint off_ish    = 96u + n;
-    uint off_gmask  = 96u + 4u * n;
-    uint off_wq     = 96u + 16u * n;
-    uint off_qself  = 96u + 19u * n;
-    uint off_wyl    = 96u + 22u * n;
-    uint off_ylself = 96u + 25u * n;
-    uint off_r0     = 96u + 28u * n;
-    uint off_ybuf   = 96u + 49u * n;
+    uint off_ish    = ST_HDR + n;
+    uint off_gmask  = ST_HDR + 4u * n;
+    uint off_wq     = ST_HDR + 16u * n;
+    uint off_qself  = ST_HDR + 19u * n;
+    uint off_wyl    = ST_HDR + 22u * n;
+    uint off_ylself = ST_HDR + 25u * n;
+    uint off_r0     = ST_HDR + 28u * n;
+    uint off_ybuf   = ST_HDR + 55u * n;
 
     uint hist_len = active_step ? uint(st_mem[2]) : 0u;
     int  last_sl  = active_step ? int(st_mem[11]) : -1;
@@ -109,7 +104,9 @@ void main() {
         gr = dot(g, r0);
     }
     float b_gr = wgReduceSum(gr);
-    if (tid == 0u && active_step) atomicAddFloat(7u, b_gr);
+    if (tid == 0u && active_step) {
+        red_buf[RED_SIZE + 7u * num_groups + wg] = b_gr;
+    }
 
     uint stride = 3u * n;
     float yhy = 0.0;
@@ -119,9 +116,11 @@ void main() {
         yhy = dot(yl, hy);
     }
     float b_yhy = wgReduceSum(yhy);
-    if (tid == 0u && active_step && last_sl >= 0) atomicAddFloat(8u, b_yhy);
+    if (tid == 0u && active_step && last_sl >= 0) {
+        red_buf[RED_SIZE + 8u * num_groups + wg] = b_yhy;
+    }
 
-    for (uint k = 0u; k < 6u; ++k) {
+    for (uint k = 0u; k < MAX_M; ++k) {
         bool active_k = (k < hist_len);
         uint sl = active_k ? uint(st_mem[16u + k]) : 0u;
         float yr = 0.0;
@@ -131,6 +130,8 @@ void main() {
             yr = dot(yk, r0);
         }
         float b_yr = wgReduceSum(yr);
-        if (tid == 0u && active_k) atomicAddFloat(28u + sl, b_yr);
+        if (tid == 0u && active_k) {
+            red_buf[RED_SIZE + (34u + sl) * num_groups + wg] = b_yr;
+        }
     }
 }

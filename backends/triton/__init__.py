@@ -1,6 +1,10 @@
-"""Limba GPU backends (Fused Triton + Reference PyTorch)."""
+"""Limba Python backends (Reference PyTorch + optional Fused Triton GPU)."""
 
-from .limba_torch import LimbaConfig, LimbaTorch
-from .limba_triton import LimbaTriton
+from .limba_torch import LIMBA_MAX_M, LimbaConfig, LimbaTorch
 
-__all__ = ["LimbaConfig", "LimbaTorch", "LimbaTriton"]
+try:
+    from .limba_triton import LimbaTriton
+except ImportError:
+    LimbaTriton = None  # type: ignore[assignment,misc]
+
+__all__ = ["LIMBA_MAX_M", "LimbaConfig", "LimbaTorch", "LimbaTriton"]

@@ -24,9 +24,11 @@ layout(std140, set = 0, binding = 0) uniform LimbaParams {
     float initial_scale;
 } params;
 
-layout(std430, set = 0, binding = 3) writeonly buffer DeltaOutBuf { float delta_out[]; };
+layout(std430, set = 0, binding = 3)          buffer DeltaOutBuf { float delta_out[]; };
 layout(std430, set = 0, binding = 5) readonly  buffer VertMetaBuf { vec4  vert_meta[]; };
 layout(std430, set = 0, binding = 6) buffer           StateBuf    { float st_mem[]; };
+
+const uint ST_HDR = 128u;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -34,11 +36,11 @@ void main() {
     if (i >= n) return;
 
     bool free_v = (vert_meta[i].z > 0.5);
-    uint off_ish   = 96u + n;
-    uint off_gmask = 96u + 4u * n;
-    uint off_lastg = 96u + 13u * n;
-    uint off_r0    = 96u + 28u * n;
-    uint off_sbuf  = 96u + 31u * n;
+    uint off_ish   = ST_HDR + n;
+    uint off_gmask = ST_HDR + 4u * n;
+    uint off_lastg = ST_HDR + 13u * n;
+    uint off_r0    = ST_HDR + 28u * n;
+    uint off_sbuf  = ST_HDR + 31u * n;
 
     vec3 g = vec3(st_mem[off_gmask + 3u * i], st_mem[off_gmask + 3u * i + 1u], st_mem[off_gmask + 3u * i + 2u]);
     vec3 u = vec3(0.0);
@@ -57,7 +59,7 @@ void main() {
         uint stride = 3u * n;
         for (int k = 0; k < hist_len; ++k) {
             uint sl = uint(st_mem[16 + k]);
-            float nc = -st_mem[40u + sl];
+            float nc = -st_mem[48u + sl];
             uint so = off_sbuf + sl * stride + 3u * i;
             u += nc * vec3(st_mem[so], st_mem[so + 1u], st_mem[so + 2u]);
         }
