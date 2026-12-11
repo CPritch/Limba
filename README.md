@@ -77,6 +77,11 @@ Limba is built for **real-time deformable assets** — not engineering FEA, rigi
 | ![Extreme Hydraulic Crush Inversion](assets/limits/extreme_crush_inversion.gif) | ![Fast Projectile Tunneling Without CCD](assets/limits/fast_tunneling_no_ccd.gif) |
 | *To stay fast and predictable on GPU, Limba skips backtracking line searches and inversion barriers. Slamming a soft block past ~95% compression in one coarse step flips tetrahedra inside-out (`339` inverted), leaving a tangled collapse. Use substeps, strain limiting, or an IPC solver for extreme crushing.* | *Limba is a force optimizer, not a collision engine. When a fast object moves farther than the cloth's thickness in a single frame without Continuous Collision Detection (CCD), discrete penalties miss the crossing and the spheres phase straight through. Always pair Limba with external CCD for fast impacts.* |
 
+| Pinched Multi-Layer Cloth Jamming | Sudden Teleports & Bone Snaps (Step-Cap Lag) |
+| :---: | :---: |
+| ![Pinched Multi-Layer Cloth Jamming](assets/limits/multilayer_pinch.gif) | ![Sudden Teleport Step-Cap Taffy Lag](assets/limits/teleport_step_cap.gif) |
+| *Squeezing five stacked cloth layers tightly between rigid plates fires dozens of competing layer contacts at once. Without a dedicated barrier or active-set contact solver, lower layers bleed straight through upper sheets under heavy pinch. Use an IPC/barrier contact layer for tightly pinched stacks.* | *Limba caps per-vertex displacement each iteration for stability, so an instant 1-frame teleport or animation cut stretches unpinned cloth like taffy before catapulting it across the scene. On teleports or camera cuts, warp the mesh with the root transform and call `reset_all()`.* |
+
 ---
 
 ## Real-Time Frame Budget (60 FPS = 16.67 ms)
