@@ -7,7 +7,48 @@
 [![Backends: CPU | CUDA | Triton | GLSL | WGSL | HLSL](https://img.shields.io/badge/backends-CPU%20%7C%20CUDA%20%7C%20Triton%20%7C%20GLSL%20%7C%20WGSL%20%7C%20HLSL-2ea44f.svg)](#backends)
 [![Godot 4 GDExtension](https://img.shields.io/badge/Godot%204-GDExtension-478cbf.svg)](#godot-4-gdextension)
 
-Limba makes implicit cloth and soft-body physics fast and stable without sparse matrix assembly, linear solvers, or neural networks. Give it your mesh topology and per-vertex energy gradients each iteration; it returns stable vertex displacements in microseconds, even across **1000:1 mixed-material stiffness jumps** and sudden collision impacts.
+Limba makes implicit cloth and soft-body physics fast and stable without sparse matrix assembly, linear solvers, or neural networks. Give it your mesh topology and per-vertex energy gradients each iteration; it returns stable vertex displacements in microseconds, even across **1000:1 mixed-material stiffness jumps**, live runtime stiffness changes, and sudden collision impacts.
+
+---
+
+## Real-Time Showcase (Limba v1.1)
+
+Every scene below runs **end-to-end in real time on GPU** (`< 16.67 ms/frame` at 60 Hz on an RTX 5060) with **0% global artificial velocity damping** and **0 inverted tetrahedra**, rendered with Blender EEVEE Next ray tracing:
+
+| Inflatable Tube Man (`3.66 ms` · 273 FPS) | Thermal Phase-Change Steel (`14.09 ms` · 71 FPS) | Rigged Runner Cloak Tear (`15.13 ms` · 66 FPS) |
+| :---: | :---: | :---: |
+| ![Wacky Waving Inflatable Tube Man](assets/showcase/tube_man.gif) | ![Thermal Phase-Change Forged Steel Bar](assets/showcase/thermal_phase.gif) | ![Rigged Runner Cloak Snag and Tear](assets/showcase/xbot_cloth_tear.gif) |
+| *`135×` live flexural stiffness wave + radial pressure cycling with zero re-factorization.* | *`394×` live SNH modulus swing (`65 MPa ↔ 165 kPa`): rigid drop, molten sag, dull quench-lock.* | *Bilateral cloth-to-cloth contact over Mixamo rig + snag-driven Griffith fracture.* |
+
+| Falling Helix Hover (`12.69 ms` · 79 FPS) | Towel Wring Supercoil (`11.50 ms` · 87 FPS) | Emerald Silk Through Gold Ring (`12.40 ms` · 81 FPS) |
+| :---: | :---: | :---: |
+| ![Falling Helix Hover](assets/showcase/slinky_hover.gif) | ![Towel Wring Supercoil](assets/showcase/towel_wring.gif) | ![Emerald Silk Through Gold Ring](assets/showcase/silk_ring.gif) |
+| *Emergent Slinky paradox: bottom turn hovers at `+0.0 mm` until the collapse wave arrives.* | *Cloth cylinder twisted past bifurcation into tight self-contacting plectoneme supercoils.* | *Thin charmeuse silk drawn by one corner through a tight 24k gold ring, blooming on exit.* |
+
+| Prestressed Saddle Canopy (`7.27 ms` · 138 FPS) | Origami Magic Ball (`10.92 ms` · 92 FPS) | Badminton Shuttlecock (`5.49 ms` · 182 FPS) |
+| :---: | :---: | :---: |
+| ![Prestressed Saddle Membrane Canopy](assets/showcase/saddle_canopy.gif) | ![Origami Magic Ball](assets/showcase/magic_ball.gif) | ![Badminton Shuttlecock on String Bed](assets/showcase/shuttlecock.gif) |
+| *Rigid and volumetric spheres launching anticlastic waves across a 4-point tensile membrane.* | *Waterbomb origami tessellation morphing `2.7×` radially/axially with crisp `C8` symmetry.* | *Coupled impact: cork base, 16 blooming feathers, and `19×19` woven string-bed pocket.* |
+
+| Giant Stockinette Knit (`9.59 ms` · 104 FPS) | Borromean Trio (`16.20 ms` · 62 FPS) | The Rattleback (`11.92 ms` · 84 FPS) |
+| :---: | :---: | :---: |
+| ![Giant Stockinette Knit Swatch](assets/showcase/giant_knit.gif) | ![Borromean Trio](assets/showcase/borromean_trio.gif) | ![The Rattleback](assets/showcase/rattleback.gif) |
+| *6 separate yarn courses (zero glue springs): fabric stretch emerges purely from yarn contact.* | *Three topologically interlocked elastomer rings squashing and rebounding without separating.* | *Asymmetric FEM celt spun the wrong way: wobbles, halts, and reverses spin direction.* |
+
+<details>
+<summary><strong>More Real-Time Showcase Demos (6)</strong></summary>
+
+| Elastic Timber Gridshell (`13.14 ms` · 76 FPS) | Torsion-Diamond Sleeve (`7.96 ms` · 126 FPS) | 24k Gold Mesh over Bronze (`13.95 ms` · 72 FPS) |
+| :---: | :---: | :---: |
+| ![Elastic Ash-Timber Gridshell](assets/showcase/gridshell.gif) | ![Torsion-Diamond Sleeve](assets/showcase/torsion_sleeve.gif) | ![24k Gold Ring-Mesh over Bronze Bust](assets/showcase/gold_mesh_bust.gif) |
+| *Flat pinned lath grid buckling cleanly upward into a double-curved architectural dome.* | *Thin backlit silicone cylinder twisting into helical Yoshimura diamond buckling patterns.* | *High-density `19,300 kg/m³` gold mesh pouring in heavy catenary folds over a bronze bust.* |
+
+| Flexure Metronome (`14.23 ms` · 70 FPS) | Soliton Bistable Arches (`12.69 ms` · 79 FPS) | 7×7 Sounding Rod Field (`9.12 ms` · 110 FPS) |
+| :---: | :---: | :---: |
+| ![Flexure Metronome](assets/showcase/flexure_metronome.gif) | ![Soliton Bistable Arch Chain](assets/showcase/soliton_arches.gif) | ![Sounding Rod Field](assets/showcase/sounding_rods.gif) |
+| *`19,300 kg/m³` tungsten bob on thin leaf flexure ticking at constant amplitude (0% damping).* | *20 coupled bistable arches propagating a self-sustaining snap-through wave down a rail.* | *49 spring-bronze Euler-Bernoulli rods clashing in a cascade of 33,742 rod-rod contacts.* |
+
+</details>
 
 ---
 
