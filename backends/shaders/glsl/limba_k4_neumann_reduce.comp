@@ -43,7 +43,9 @@ float wgReduceSum(float v) {
         if (tid < s) s_red[tid] += s_red[tid + s];
         barrier();
     }
-    return s_red[0];
+    float res = s_red[0];
+    barrier();
+    return res;
 }
 
 void main() {

@@ -56,6 +56,7 @@ __device__ __forceinline__ float block_reduce_sum(float v) {
     if (wid == 0) {
         for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffff, v, off);
     }
+    __syncthreads();
     return v;
 }
 
@@ -70,6 +71,7 @@ __device__ __forceinline__ float block_reduce_max(float v) {
     if (wid == 0) {
         for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffff, v, off));
     }
+    __syncthreads();
     return v;
 }
 

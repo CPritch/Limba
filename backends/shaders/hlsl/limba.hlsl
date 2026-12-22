@@ -49,7 +49,9 @@ float wgReduceSum(uint tid, float v) {
         if (tid < s) s_red[tid] += s_red[tid + s];
         GroupMemoryBarrierWithGroupSync();
     }
-    return s_red[0];
+    float res = s_red[0];
+    GroupMemoryBarrierWithGroupSync();
+    return res;
 }
 
 float wgReduceMax(uint tid, float v) {
@@ -59,7 +61,9 @@ float wgReduceMax(uint tid, float v) {
         if (tid < s) s_red[tid] = max(s_red[tid], s_red[tid + s]);
         GroupMemoryBarrierWithGroupSync();
     }
-    return s_red[0];
+    float res = s_red[0];
+    GroupMemoryBarrierWithGroupSync();
+    return res;
 }
 
 float ctaReduceSum(uint tid, uint slot, uint num_groups, bool is_active) {

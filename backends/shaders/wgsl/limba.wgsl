@@ -60,7 +60,9 @@ fn wgReduceSum(tid: u32, v: f32) -> f32 {
         workgroupBarrier();
         s = s >> 1u;
     }
-    return s_red[0];
+    let res = s_red[0];
+    workgroupBarrier();
+    return res;
 }
 
 fn wgReduceMax(tid: u32, v: f32) -> f32 {
@@ -72,7 +74,9 @@ fn wgReduceMax(tid: u32, v: f32) -> f32 {
         workgroupBarrier();
         s = s >> 1u;
     }
-    return s_red[0];
+    let res = s_red[0];
+    workgroupBarrier();
+    return res;
 }
 
 fn ctaReduceSum(tid: u32, slot: u32, num_groups: u32, is_active: bool) -> f32 {

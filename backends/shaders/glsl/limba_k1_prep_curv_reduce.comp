@@ -45,7 +45,9 @@ float wgReduceSum(float v) {
         if (tid < s) s_red[tid] += s_red[tid + s];
         barrier();
     }
-    return s_red[0];
+    float res = s_red[0];
+    barrier();
+    return res;
 }
 
 float wgReduceMax(float v) {
@@ -56,7 +58,9 @@ float wgReduceMax(float v) {
         if (tid < s) s_red[tid] = max(s_red[tid], s_red[tid + s]);
         barrier();
     }
-    return s_red[0];
+    float res = s_red[0];
+    barrier();
+    return res;
 }
 
 void main() {
