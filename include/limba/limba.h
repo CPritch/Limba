@@ -55,8 +55,8 @@ typedef struct LimbaConfig {
     float   spike_snap;     /* Instant curvature snap threshold (>0, default: 4.0) */
     float   cos_min;        /* Minimum cos(s, y) to accept curvature pair (default: 0.02) */
     float   kink_thresh;    /* Reset L-BFGS buffer if ||g_k|| > kink_thresh * ||g_{k-1}|| (default: 2.0) */
-    float   max_step;       /* Per-vertex SO(3)-invariant Euclidean step cap in world units (default: 0.05; <=0 disables) */
-    float   initial_scale;  /* Cold-start step scale on very first iteration (default: 1e-4) */
+    float   max_step;       /* Per-vertex SO(3)-invariant Euclidean step cap in world units (default: 0.05 m; scale for cm engines; <=0 disables) */
+    float   initial_scale;  /* Cold-start step scale on very first iteration in world units (default: 1e-4 m; scale for cm engines) */
 } LimbaConfig;
 
 /* Returns universal defaults ("Limba C6") validated across 100:1-1000:1 volumetric FEM and PDEs. */

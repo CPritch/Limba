@@ -280,7 +280,7 @@ void bench_cantilever_beam() {
     const float mass = 0.05f;
     const float m_inv_h2 = mass / (dt * dt);
 
-    auto run_solver = [&](const char* name, int mode) {
+    auto run_solver = [&](const char* name, int mode, int num_iters, const std::vector<float>* x_ref_final, double tip_y_ref) -> std::vector<float> {
         std::vector<float> x = x_rest, x_prev = x_rest, x_tilde = x_rest;
         std::vector<float> g(3 * n), d(3 * n);
         LimbaConfig cfg = limba_default_config();
@@ -320,7 +320,7 @@ void bench_cantilever_beam() {
                 }
             };
 
-            for (int it = 0; it < 15; ++it) {
+            for (int it = 0; it < num_iters; ++it) {
                 eval_g();
                 if (mode == 0) {
                     const float lr = 1.0f / 800000.0f;
@@ -343,15 +343,58 @@ void bench_cantilever_beam() {
         double mean_gn = 0.0;
         for (double v : frame_gn) mean_gn += v;
         mean_gn /= static_cast<double>(frame_gn.size());
-        std::printf(
-            "  %-24s | med ||g|| = %.3e | mean ||g|| = %.3e | %.2f ms (60 frames)\n",
-            name, frame_gn[frame_gn.size() / 2], mean_gn, total_ms
-        );
+
+        // Compute physical tip sag (average Y displacement of tip face ix == nx - 1)
+        double tip_y = 0.0;
+        int tip_cnt = 0;
+        for (int iy = 0; iy < ny; ++iy) {
+            for (int iz = 0; iz < nz; ++iz) {
+                const int v = vid(nx - 1, iy, iz);
+                tip_y += static_cast<double>(x[3 * v + 1] - x_rest[3 * v + 1]);
+                ++tip_cnt;
+            }
+        }
+        tip_y /= static_cast<double>(tip_cnt);
+
+        if (x_ref_final != nullptr) {
+            double se = 0.0;
+            int free_cnt = 0;
+            for (int i = 0; i < n; ++i) {
+                if (pin[static_cast<size_t>(i)]) continue;
+                for (int c = 0; c < 3; ++c) {
+                    const double df = static_cast<double>(x[3 * i + c] - (*x_ref_final)[3 * i + c]);
+                    se += df * df;
+                }
+                ++free_cnt;
+            }
+            const double rmse_mm = std::sqrt(se / static_cast<double>(free_cnt)) * 1000.0;
+            const double tip_err_mm = std::fabs(tip_y - tip_y_ref) * 1000.0;
+            std::printf(
+                "  %-24s | med ||g|| = %.2e | pos RMSE = %6.2f mm | tip sag = %+6.1f mm (err %5.2f mm) | %5.2f ms\n",
+                name, frame_gn[frame_gn.size() / 2], rmse_mm, tip_y * 1000.0, tip_err_mm, total_ms
+            );
+        } else {
+            std::printf(
+                "  %-24s | med ||g|| = %.2e | tip sag = %+6.1f mm (200-iter converged reference)\n",
+                name, frame_gn[frame_gn.size() / 2], tip_y * 1000.0
+            );
+        }
+        return x;
     };
 
-    run_solver("Gradient Descent (1/L)", 0);
-    run_solver("Standard L-BFGS (m=6)", 1);
-    run_solver("Limba (CPU C++17)", 2);
+    const std::vector<float> x_ref = run_solver("Reference (200 it/f)", 2, 200, nullptr, 0.0);
+    double tip_y_ref = 0.0;
+    for (int iy = 0; iy < ny; ++iy) {
+        for (int iz = 0; iz < nz; ++iz) {
+            const int v = vid(nx - 1, iy, iz);
+            tip_y_ref += static_cast<double>(x_ref[3 * v + 1] - x_rest[3 * v + 1]);
+        }
+    }
+    tip_y_ref /= static_cast<double>(ny * nz);
+
+    run_solver("Gradient Descent (1/L)", 0, 15, &x_ref, tip_y_ref);
+    run_solver("Standard L-BFGS (m=6)", 1, 15, &x_ref, tip_y_ref);
+    run_solver("Limba (CPU C++17)", 2, 15, &x_ref, tip_y_ref);
 }
 
 void bench_throughput(int nx, int ny, int iters) {
@@ -369,37 +412,107 @@ void bench_throughput(int nx, int ny, int iters) {
     std::vector<uint8_t> pinned(static_cast<size_t>(n), 0);
     for (int j = 0; j < ny; ++j) pinned[static_cast<size_t>(j)] = 1;
 
-    auto opt = limba::Optimizer::from_edges(n, edges.data(), static_cast<int32_t>(edges.size() / 2), pinned.data());
-    std::mt19937 rng(42);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
-    std::vector<float> g(3 * n), d(3 * n);
-    for (float& v : g) v = nd(rng);
+    LimbaConfig cfg = limba_default_config();
+    cfg.max_step = 1.0f;
+    auto opt = limba::Optimizer::from_edges(n, edges.data(), static_cast<int32_t>(edges.size() / 2), pinned.data(), &cfg);
 
-    opt.begin_step();
-    for (int it = 0; it < 15; ++it) {
-        opt.iterate(g.data(), nullptr, d.data());
-        for (int i = 0; i < 3 * n; ++i) g[i] *= 0.95f;
+    // Evaluate a real 100:1 stiffness-jump SPD grid quadratic to record a genuine 15-iter (G, U) trajectory
+    // so L-BFGS curvature pairs are accepted and full memory_m=6 history is active during timing.
+    auto eval_grid_quad = [&](const std::vector<float>& x, std::vector<float>& g) {
+        std::fill(g.begin(), g.end(), 0.0f);
+        for (int i = 0; i < n; ++i) {
+            if (pinned[static_cast<size_t>(i)]) continue;
+            g[3 * i + 0] = 1e-2f * x[3 * i + 0];
+            g[3 * i + 1] = 1e-2f * x[3 * i + 1];
+            g[3 * i + 2] = 1e-2f * x[3 * i + 2];
+        }
+        const int num_e = static_cast<int>(edges.size() / 2);
+        for (int e = 0; e < num_e; ++e) {
+            const int u = edges[2 * e], v = edges[2 * e + 1];
+            const float k = ((u / ny) >= nx / 2) ? 100.0f : 1.0f;
+            for (int c = 0; c < 3; ++c) {
+                const float df = k * (x[3 * u + c] - x[3 * v + c]);
+                if (!pinned[static_cast<size_t>(u)]) g[3 * u + c] += df;
+                if (!pinned[static_cast<size_t>(v)]) g[3 * v + c] -= df;
+            }
+        }
+    };
+
+    std::mt19937 rng(42);
+    std::normal_distribution<float> nd(0.0f, 0.01f);
+    std::vector<float> x(3 * n, 0.0f), d(3 * n, 0.0f);
+    for (int i = 0; i < nx; ++i) {
+        const float gx = static_cast<float>(i) / static_cast<float>(nx - 1);
+        for (int j = 0; j < ny; ++j) {
+            const float gy = static_cast<float>(j) / static_cast<float>(ny - 1);
+            const int u = i * ny + j;
+            if (!pinned[static_cast<size_t>(u)]) {
+                x[3 * u + 0] = 0.1f * gx * gx + nd(rng);
+                x[3 * u + 1] = 0.1f * std::sin(3.14159265f * gy) * gx + nd(rng);
+                x[3 * u + 2] = 0.05f * gx + nd(rng);
+            }
+        }
     }
 
+    // Record warm 15-iteration trajectory (G_seq[it], U_seq[it]) and verify active curvature acceptance
+    std::vector<std::vector<float>> g_seq(static_cast<size_t>(iters), std::vector<float>(3 * n));
+    std::vector<std::vector<float>> u_seq(static_cast<size_t>(iters), std::vector<float>(3 * n));
+    opt.begin_step();
+    int accepted_pairs = 0;
+    double prev_gn = 0.0;
+    for (int it = 0; it < iters; ++it) {
+        eval_grid_quad(x, g_seq[static_cast<size_t>(it)]);
+        if (it > 0) {
+            double sy = 0.0, u2 = 0.0, y2 = 0.0, g2 = 0.0;
+            for (int k = 0; k < 3 * n; ++k) {
+                const double uk = u_seq[static_cast<size_t>(it)][k];
+                const double gk = g_seq[static_cast<size_t>(it)][k];
+                const double yk = gk - g_seq[static_cast<size_t>(it - 1)][k];
+                sy += uk * yk; u2 += uk * uk; y2 += yk * yk; g2 += gk * gk;
+            }
+            const double gn = std::sqrt(g2);
+            if (gn <= cfg.kink_thresh * prev_gn && sy > cfg.cos_min * std::sqrt(u2 * y2)) {
+                ++accepted_pairs;
+            }
+            prev_gn = gn;
+        } else {
+            double g2 = 0.0;
+            for (float v : g_seq[0]) g2 += static_cast<double>(v) * v;
+            prev_gn = std::sqrt(g2);
+        }
+        opt.iterate(g_seq[static_cast<size_t>(it)].data(),
+                    it == 0 ? nullptr : u_seq[static_cast<size_t>(it)].data(),
+                    d.data());
+        for (int k = 0; k < 3 * n; ++k) x[k] += d[k];
+        if (it + 1 < iters) u_seq[static_cast<size_t>(it + 1)] = d;
+    }
+    if (accepted_pairs < cfg.memory_m) {
+        std::fprintf(stderr, "ERROR: Throughput benchmark only accepted %d/%d L-BFGS pairs!\n", accepted_pairs, cfg.memory_m);
+        std::exit(1);
+    }
+
+    const int steps_per_trial = (n >= 50000) ? 5 : 20;
     std::vector<double> us_samples;
     for (int trial = 0; trial < 5; ++trial) {
         auto t0 = std::chrono::steady_clock::now();
-        for (int step = 0; step < 20; ++step) {
+        for (int step = 0; step < steps_per_trial; ++step) {
             opt.begin_step();
             for (int it = 0; it < iters; ++it) {
-                opt.iterate(g.data(), nullptr, d.data());
+                opt.iterate(g_seq[static_cast<size_t>(it)].data(),
+                            it == 0 ? nullptr : u_seq[static_cast<size_t>(it)].data(),
+                            d.data());
             }
         }
         auto t1 = std::chrono::steady_clock::now();
         const double ms_total = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        us_samples.push_back((ms_total * 1000.0) / (20.0 * iters));
+        us_samples.push_back((ms_total * 1000.0) / (static_cast<double>(steps_per_trial) * iters));
     }
     std::sort(us_samples.begin(), us_samples.end());
     const double us_per_iter = us_samples[us_samples.size() / 2];
     const double ms_per_frame = (us_per_iter * iters) / 1000.0;
     std::printf(
-        "  CPU SIMD/OpenMP (%5d verts, %2d iters/frame): %6.1f us/iter | %5.2f ms/frame (median of 5)\n",
-        n, iters, us_per_iter, ms_per_frame
+        "  CPU SIMD/OpenMP (%6d verts, %2d iters, active m=%d): %6.1f us/iter | %5.2f ms/frame (median of 5)\n",
+        n, iters, cfg.memory_m, us_per_iter, ms_per_frame
     );
 }
 
@@ -411,9 +524,11 @@ int main() {
     std::printf("======================================================================\n");
     bench_heterogeneous_quadratic();
     bench_cantilever_beam();
-    std::printf("\n[3] CPU SIMD/OpenMP Optimizer Throughput Scaling\n");
+    std::printf("\n[3] CPU SIMD/OpenMP Optimizer Throughput Scaling (Active m=6 History)\n");
     bench_throughput(32, 32, 15);    // 1,024 verts
     bench_throughput(72, 72, 15);    // 5,184 verts
     bench_throughput(115, 115, 15);  // 13,225 verts
+    bench_throughput(224, 224, 15);  // 50,176 verts
+    bench_throughput(317, 317, 15);  // 100,489 verts
     return 0;
 }

@@ -401,54 +401,96 @@ int main() {
         }
     }
 
-    // 2. Native CUDA Microbenchmark at 1,024 / 5,184 / 13,225 vertices (eager & CUDA-Graph!)
-    for (int side : {32, 72, 115}) {
+    // 2. Native CUDA Graph Throughput Scaling (1K to 501K verts, ACTIVE m=6 L-BFGS history!)
+    std::printf("\n[Native CUDA Graph Throughput Scaling — Active m=6 History]\n");
+    for (int side : {32, 72, 115, 224, 317, 708}) {
         std::vector<int32_t> brp, bnb, bed;
         std::vector<uint8_t> bpin;
         std::vector<float> bek;
         build_grid(side, side, 100.0f, brp, bnb, bpin, bed, bek);
-        int bn = side * side;
-        LimbaCudaContext* bctx = limba_cuda_create_from_csr(bn, brp.data(), bnb.data(), bpin.data(), nullptr);
-        std::vector<float> hg(3 * bn, 0.1f);
-        for (int i = 0; i < 3 * bn; ++i) hg[i] = nd(rng);
-        float *bg = nullptr, *bd = nullptr;
-        cudaMalloc(&bg, 3 * bn * sizeof(float));
-        cudaMalloc(&bd, 3 * bn * sizeof(float));
-        cudaMemcpy(bg, hg.data(), 3 * bn * sizeof(float), cudaMemcpyHostToDevice);
+        const int bn = side * side;
+        const int iters = 15;
 
-        // Warmup
+        LimbaConfig bcfg = limba_default_config();
+        bcfg.max_step = 1.0f;
+        LimbaCudaContext* bctx = limba_cuda_create_from_csr(bn, brp.data(), bnb.data(), bpin.data(), &bcfg);
+
+        std::vector<float> hx0(3 * bn, 0.0f);
+        std::mt19937 brng(42);
+        for (int i = 0; i < side; ++i) {
+            float gx = i / static_cast<float>(side - 1);
+            for (int j = 0; j < side; ++j) {
+                float gy = j / static_cast<float>(side - 1);
+                int u = i * side + j;
+                if (!bpin[u]) {
+                    hx0[3 * u + 0] = 0.1f * gx * gx + nd(brng);
+                    hx0[3 * u + 1] = 0.1f * std::sin(3.14159265f * gy) * gx + nd(brng);
+                    hx0[3 * u + 2] = 0.05f * gx + nd(brng);
+                }
+            }
+        }
+
+        // Record a genuine 15-iter SPD quadratic (G[it], U[it]) trajectory on GPU so L-BFGS fills to m=6
+        float *dx = nullptr, *bd = nullptr;
+        cudaMalloc(&dx, 3 * bn * sizeof(float));
+        cudaMalloc(&bd, 3 * bn * sizeof(float));
+        std::vector<float*> d_gseq(iters, nullptr), d_useq(iters, nullptr);
+        for (int it = 0; it < iters; ++it) {
+            cudaMalloc(&d_gseq[it], 3 * bn * sizeof(float));
+            if (it > 0) cudaMalloc(&d_useq[it], 3 * bn * sizeof(float));
+        }
+
+        const int blocks_v = (bn + 255) / 256;
+        const int blocks_3v = (3 * bn + 255) / 256;
+        cudaMemcpy(dx, hx0.data(), 3 * bn * sizeof(float), cudaMemcpyHostToDevice);
         limba_cuda_begin_step(bctx, 0);
-        for (int it = 0; it < 20; ++it) limba_cuda_iterate(bctx, bg, nullptr, bd, 0);
+        for (int it = 0; it < iters; ++it) {
+            k_eval_quad_grid<<<blocks_v, 256>>>(dx, d_gseq[it], side, side, 100.0f);
+            limba_cuda_iterate(bctx, d_gseq[it], it == 0 ? nullptr : d_useq[it], bd, 0);
+            if (it + 1 < iters) cudaMemcpy(d_useq[it + 1], bd, 3 * bn * sizeof(float), cudaMemcpyDeviceToDevice);
+            k_add_inplace<<<blocks_3v, 256>>>(dx, bd, 3 * bn);
+        }
         cudaDeviceSynchronize();
 
-        // Capture 15-iter CUDA Graph
+        // Capture warm 15-iter CUDA Graph feeding recorded (G[it], U[it]) -> active m=6 history on every launch
         cudaStream_t stream;
         cudaStreamCreate(&stream);
         cudaGraph_t cgraph;
         cudaGraphExec_t instance;
         cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
         limba_cuda_begin_step(bctx, stream);
-        for (int it = 0; it < 15; ++it) limba_cuda_iterate(bctx, bg, nullptr, bd, stream);
+        for (int it = 0; it < iters; ++it) {
+            limba_cuda_iterate(bctx, d_gseq[it], it == 0 ? nullptr : d_useq[it], bd, stream);
+        }
         cudaStreamEndCapture(stream, &cgraph);
         cudaGraphInstantiate(&instance, cgraph, nullptr, nullptr, 0);
 
+        // Warmup graph launches
+        for (int w = 0; w < 5; ++w) cudaGraphLaunch(instance, stream);
+        cudaStreamSynchronize(stream);
+
         cudaEvent_t ev0, ev1;
         cudaEventCreate(&ev0); cudaEventCreate(&ev1);
-        const int runs = 100;
+        const int runs = (bn >= 100000) ? 40 : 100;
         cudaEventRecord(ev0, stream);
         for (int r = 0; r < runs; ++r) cudaGraphLaunch(instance, stream);
         cudaEventRecord(ev1, stream);
         cudaEventSynchronize(ev1);
         float ms = 0.0f;
         cudaEventElapsedTime(&ms, ev0, ev1);
-        float us_per_iter = (ms * 1000.0f) / (runs * 15.0f);
+        float us_per_iter = (ms * 1000.0f) / (runs * static_cast<float>(iters));
         float ms_per_frame = ms / runs;
-        std::printf("  Native CUDA Graph (%5d verts, 15 iters): %5.1f us/iter | %5.3f ms/frame\n", bn, us_per_iter, ms_per_frame);
+        std::printf("  Native CUDA Graph (%6d verts, 15 iters, active m=6): %6.1f us/iter | %6.3f ms/frame\n",
+                    bn, us_per_iter, ms_per_frame);
 
         cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         cudaGraphExecDestroy(instance); cudaGraphDestroy(cgraph);
         cudaStreamDestroy(stream);
-        cudaFree(bg); cudaFree(bd);
+        for (int it = 0; it < iters; ++it) {
+            cudaFree(d_gseq[it]);
+            if (d_useq[it]) cudaFree(d_useq[it]);
+        }
+        cudaFree(dx); cudaFree(bd);
         limba_cuda_destroy(bctx);
     }
     std::printf("ALL STANDALONE CUDA TESTS PASSED!\n");
