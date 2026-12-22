@@ -17,7 +17,7 @@ On the benchmark scenes provided, Limba matches or improves on NeDO without any 
 
 It ships as an easy-to-use, zero-dependency C99/C++17 core (plus CUDA, Triton, and compute shader backends) compatible with any engine of your choice, along with a Godot 4 demo scene for inspiration. Take a look at the showcase below to see what Limba is capable of.
 
-<!-- TODO: Embed showcase MP4 (including side-by-side NeDO comparisons) -->
+https://github.com/user-attachments/assets/ab2c15f1-c435-4a21-87a8-b1bed13160b5
 
 ---
 
@@ -172,5 +172,5 @@ Dual-licensed for commercial and open-source use under your choice of:
 
 See [`NOTICE`](NOTICE) for full acknowledgements.
 
-[^1]: <!-- TODO: Short explanation of what an optimiser is and what it isn't -->
-[^2]: I am not a physics simulation or optimisation researcher, so I defer to the experts in this space — including the [NeDO](https://github.com/zhojyu/nedo) authors and researchers like [Miles Macklin](https://mmacklin.com), [Anka He Chen](https://ankachan.github.io), and [Tiantian Liu](https://tiantianliu.cn). If they spot flaws in my maths or framing, trust their take over mine. If any group or individual would like to take ownership and responsibility of this project, I am keen to hand it over to committed FOSS developers should it prove useful.
+[^1]: An optimiser is not a full physics simulation; do not expect Limba to provide any collisions or material physics. Limba is a stepper that tries to find an equilibrium for unbalanced forces given an iteration budget. On each iteration it computes a displacement for each vertex towards that equilibrium.
+[^2]: I am not a physics simulation or optimisation researcher, so I defer to the experts in this space, including the [NeDO](https://github.com/zhojyu/nedo) authors and researchers like [Miles Macklin](https://mmacklin.com), [Anka He Chen](https://ankachan.github.io), and [Tiantian Liu](https://tiantianliu.cn). If they spot flaws in my maths or framing, trust their take over mine. If any group or individual would like to take ownership and responsibility of this project, I am keen to hand it over to committed FOSS developers should it prove useful.
