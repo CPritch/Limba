@@ -17,7 +17,7 @@ The project grew out of investigating[^2] [NeDO](https://github.com/zhojyu/nedo)
 
 It handles 100:1 stiffness contrasts at 15 iterations (and up to ~1000:1 at 30+ iterations) on volumetric soft bodies, and moderate contrasts (~10:1 to 30:1) on thin cloth, along with runtime stiffness changes and sudden collision impacts. It ships as a zero-dependency C99/C++17 core (plus CUDA, Triton, and compute shader backends) and a Godot 4 showroom demo. Take a look at the showcase below to see what Limba is capable of.
 
-https://github.com/user-attachments/assets/1b07c827-d5c0-470e-b2b5-a1a2ea702b5a
+https://github.com/user-attachments/assets/b64dd360-3f72-4ac6-8679-f042a300128a
 
 ---
 
@@ -82,7 +82,7 @@ Prebuilt archives are published on the [Releases](https://github.com/CPritch/Lim
 
 ### Godot 4 Interactive Showroom
 
-Download `limba-godot-showroom-<version>.zip` from [Releases](https://github.com/CPritch/Limba/releases) (prebuilt binaries for Linux, Windows, and macOS are bundled in `bin/`), unzip, and open `project.godot` in Godot 4.5+ (verified on Godot 4.8-stable), or run:
+Try the 7-exhibit showroom directly in your browser at **[cpritch.github.io/Limba](https://cpritch.github.io/Limba/)**, or download `limba-godot-showroom-<version>.zip` from [Releases](https://github.com/CPritch/Limba/releases) (prebuilt binaries for Linux, Windows, and macOS are bundled in `bin/`), unzip, and open `project.godot` in Godot 4.5+ (verified on Godot 4.8-stable), or run:
 
 ```bash
 godot --path /path/to/limba-godot-showroom
