@@ -17,7 +17,7 @@ jobs:
       matrix:
         include:
           - target: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             archive: tar.gz
           - target: windows-x86_64
             os: windows-latest
@@ -96,7 +96,7 @@ jobs:
       matrix:
         include:
           - target: linux-x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             bin: liblimba_godot.so
           - target: windows-x86_64
             os: windows-latest
@@ -112,10 +112,20 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Cache godot-cpp build
+        uses: actions/cache@v4
+        with:
+          path: |
+            godot/godot-cpp
+            godot/build
+          key: godot-cpp-4.5-${{ matrix.target }}-${{ hashFiles('godot/CMakeLists.txt') }}
+
       - name: Clone godot-cpp (4.5)
         shell: bash
         run: |
-          git clone --branch 4.5 --depth 1 https://github.com/godotengine/godot-cpp.git godot/godot-cpp
+          if [ ! -f godot/godot-cpp/CMakeLists.txt ]; then
+            git clone --branch 4.5 --depth 1 https://github.com/godotengine/godot-cpp.git godot/godot-cpp
+          fi
 
       - name: Build GDExtension
         shell: bash
@@ -152,12 +162,13 @@ jobs:
 
           # Bundle cross-platform Godot 4 Showroom + prebuilt GDExtension binaries
           SHOWROOM="limba-godot-showroom-${TAG}"
-          mkdir -p "${SHOWROOM}/bin"
+          mkdir -p "${SHOWROOM}/bin" "${SHOWROOM}/.godot"
           cp -r godot/demo/* "${SHOWROOM}/"
-          rm -rf "${SHOWROOM}/.godot"
+          printf "res://limba.gdextension\n" > "${SHOWROOM}/.godot/extension_list.cfg"
           cp artifacts/godot-bin-linux-x86_64/liblimba_godot.so "${SHOWROOM}/bin/"
           cp artifacts/godot-bin-windows-x86_64/limba_godot.dll "${SHOWROOM}/bin/"
           cp artifacts/godot-bin-macos-arm64/liblimba_godot.dylib "${SHOWROOM}/bin/"
+          chmod +x "${SHOWROOM}/bin/liblimba_godot.so" "${SHOWROOM}/bin/liblimba_godot.dylib"
           cp godot/README.md LICENSE-MIT LICENSE-APACHE NOTICE "${SHOWROOM}/"
           zip -r "release_assets/${SHOWROOM}.zip" "${SHOWROOM}"
 
