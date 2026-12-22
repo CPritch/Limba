@@ -11,4 +11,4 @@ by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen
 (2026), https://github.com/zhojyu/nedo (Apache License 2.0).
 
 Limba contains no code, weights, assets, or neural network architecture from
-NeDO; it is an independent, clean-room analytical implementation.
+NeDO; it is an independent analytical implementation.
