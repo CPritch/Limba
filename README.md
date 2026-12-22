@@ -23,22 +23,17 @@ https://github.com/user-attachments/assets/ab2c15f1-c435-4a21-87a8-b1bed13160b5
 
 ## Known Limits & Failure Modes
 
-Limba is built for **real-time deformable assets** — not engineering FEA, rigid-body trusses, or collision detection. Knowing where a fast matrix-free solver breaks down helps you pick the right tool for each part of a scene:
+- **Rigid engineering structures:** Limba only propagates information across one hop per iteration, so stiff, long structures behave like flexible rubber. Use rigid bodies or a direct/FEA solver instead.
+- **Extreme stiffness changes:** Anything far beyond 1000:1 stiffness ratios across a mesh will degrade. The stiffest elements end up dominating the global L-BFGS dot products and shared step scale, causing stiff regions to stretch under load. Split rigid hardware into separate rigid bodies or use kinematic pins.
+- **Extreme compression:** For optimal speed Limba avoids any backtracking line-search or inversion barriers. Crushing a soft body beyond ~95% in one coarse step will likely invert tetrahedra, leaving the mesh permanently tangled and jittering after rebound. Use substeps, strain limiting, or an IPC solver instead.
+- **Fast impacts without CCD:** Limba is an optimiser, not a collision engine. If a fast collider moves beyond the cloth thickness in a single frame the object will tunnel through. Integrate continuous collision detection to aid here.
+- **Pinched multi-layer stacks:** Squeezing several stacked cloths causes competing contacts to fire at once. This causes layers to bleed through each other. Consider an IPC solver in this case.
+- **Sudden teleports:** Displacement is capped per iteration for stability, so a 1-frame root teleport stretches unpinned cloth before snapping across the scene. On teleports or camera cuts, move the mesh with the root transform and call `reset_all()`.
 
-| Rigid Engineering Structures (`20 GPa` Steel) | Extreme Stiffness Contrast (`1,000,000:1`) |
-| :---: | :---: |
-| ![Rigid Steel Cantilever Failure](assets/limits/rigid_cantilever.gif) | ![Extreme Stiffness Contrast Failure](assets/limits/extreme_stiffness_ratio.gif) |
-| *Limba only passes information across immediate mesh neighbors each iteration, so very long, ultra-stiff engineering beams cannot stay rigid in 15 iterations — this `20 GPa` steel bar droops like rubber instead of holding within `4 mm`. Use rigid bodies or a direct solver for structural steel.* | *Limba handles `100:1–1,000:1` mixed materials well, but pushing a single mesh to `1,000,000:1` lets the stiffest elements drown out everything else — the supposedly rigid gold strap stretches over 50% under load. Split truly rigid hardware out as separate rigid bodies or kinematic pins.* |
+> [!NOTE]
+> For multi-substep cloth/contact loops (e.g. 3×5 or 5×3), use `limba_substep_config(dt_sub)` / `LimbaConfig.for_substep(dt_sub)` to avoid stale curvature decay between rapid substeps.
 
-| Extreme Crushing Without Line Search | Fast Impacts Without External CCD |
-| :---: | :---: |
-| ![Extreme Hydraulic Crush Inversion](assets/limits/extreme_crush_inversion.gif) | ![Fast Projectile Tunneling Without CCD](assets/limits/fast_tunneling_no_ccd.gif) |
-| *To stay fast and predictable on GPU, Limba skips backtracking line searches and inversion barriers. Slamming a soft block past ~95% compression in one coarse step flips tetrahedra inside-out (`339` inverted), leaving a tangled collapse. Use substeps, strain limiting, or an IPC solver for extreme crushing.* | *Limba is a force optimizer, not a collision engine. When a fast object moves farther than the cloth's thickness in a single frame without Continuous Collision Detection (CCD), discrete penalties miss the crossing and the spheres phase straight through. Always pair Limba with external CCD for fast impacts.* |
-
-| Pinched Multi-Layer Cloth Jamming | Sudden Teleports & Bone Snaps (Step-Cap Lag) |
-| :---: | :---: |
-| ![Pinched Multi-Layer Cloth Jamming](assets/limits/multilayer_pinch.gif) | ![Sudden Teleport Step-Cap Taffy Lag](assets/limits/teleport_step_cap.gif) |
-| *Squeezing five stacked cloth layers tightly between rigid plates fires dozens of competing layer contacts at once. Without a dedicated barrier or active-set contact solver, lower layers bleed straight through upper sheets under heavy pinch. Use an IPC/barrier contact layer for tightly pinched stacks.* | *Limba caps per-vertex displacement each iteration for stability, so an instant 1-frame teleport or animation cut stretches unpinned cloth like taffy before catapulting it across the scene. On teleports or camera cuts, warp the mesh with the root transform and call `reset_all()`.* |
+https://github.com/user-attachments/assets/069acbe9-944f-417b-9919-465ef4cdd0c3
 
 ---
 
