@@ -1,0 +1,180 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  sdk:
+    name: C/C++ SDK (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: windows-x86_64
+            os: windows-latest
+            archive: zip
+          - target: macos-arm64
+            os: macos-latest
+            archive: tar.gz
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure & Build
+        shell: bash
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DLIMBA_BUILD_TESTS=ON \
+            -DLIMBA_BUILD_BENCHMARKS=OFF \
+            -DLIMBA_INSTALL=ON
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package SDK
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="limba-${TAG}-${{ matrix.target }}"
+          cmake --install build --config Release --prefix "${PKG}"
+          cp -r backends/shaders "${PKG}/shaders"
+          cp -r backends/cuda "${PKG}/cuda"
+          cp LICENSE-MIT LICENSE-APACHE NOTICE README.md "${PKG}/"
+          mkdir -p dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a -tzip "dist/${PKG}.zip" "${PKG}"
+          else
+            tar -czf "dist/${PKG}.tar.gz" "${PKG}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdk-${{ matrix.target }}
+          path: dist/*
+
+  python:
+    name: Python Wheel & Sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist
+
+      - name: Smoke-test wheel install
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --no-deps dist/*.whl
+          TEST_PATH="$PWD/tests/test_python_cpu.py"
+          cd /tmp
+          python "$TEST_PATH"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+
+  godot:
+    name: Godot 4 GDExtension (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-latest
+            bin: liblimba_godot.so
+          - target: windows-x86_64
+            os: windows-latest
+            bin: limba_godot.dll
+          - target: macos-arm64
+            os: macos-latest
+            bin: liblimba_godot.dylib
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Clone godot-cpp (4.5)
+        shell: bash
+        run: |
+          git clone --branch 4.5 --depth 1 https://github.com/godotengine/godot-cpp.git godot/godot-cpp
+
+      - name: Build GDExtension
+        shell: bash
+        run: |
+          cmake -S godot -B godot/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build godot/build --config Release --parallel
+          ls -lh "godot/demo/bin/${{ matrix.bin }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot-bin-${{ matrix.target }}
+          path: godot/demo/bin/${{ matrix.bin }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: [sdk, python, godot]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble release assets
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p release_assets
+
+          # C/C++ SDKs & Python wheel/sdist
+          cp artifacts/sdk-*/* release_assets/
+          cp artifacts/python-dist/* release_assets/
+
+          # Bundle cross-platform Godot 4 Showroom + prebuilt GDExtension binaries
+          SHOWROOM="limba-godot-showroom-${TAG}"
+          mkdir -p "${SHOWROOM}/bin"
+          cp -r godot/demo/* "${SHOWROOM}/"
+          rm -rf "${SHOWROOM}/.godot"
+          cp artifacts/godot-bin-linux-x86_64/liblimba_godot.so "${SHOWROOM}/bin/"
+          cp artifacts/godot-bin-windows-x86_64/limba_godot.dll "${SHOWROOM}/bin/"
+          cp artifacts/godot-bin-macos-arm64/liblimba_godot.dylib "${SHOWROOM}/bin/"
+          cp godot/README.md LICENSE-MIT LICENSE-APACHE NOTICE "${SHOWROOM}/"
+          zip -r "release_assets/${SHOWROOM}.zip" "${SHOWROOM}"
+
+          (cd release_assets && sha256sum * > SHA256SUMS.txt)
+          ls -lh release_assets/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          EXTRA_FLAGS=""
+          if [[ "${TAG}" == *-* ]]; then
+            EXTRA_FLAGS="--prerelease"
+          fi
+          gh release create "${TAG}" release_assets/* \
+            --title "Limba ${TAG}" \
+            --generate-notes \
+            ${EXTRA_FLAGS}

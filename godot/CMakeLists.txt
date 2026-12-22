@@ -15,13 +15,13 @@ if(NOT EXISTS "${GODOT_CPP_DIR}/CMakeLists.txt")
     )
 endif()
 
+# Include godot-cpp first so MSVC runtime library settings match across targets
+add_subdirectory("${GODOT_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/godot-cpp")
+
 # Include core Limba library (without tests/benchmarks)
 set(LIMBA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LIMBA_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/.." "${CMAKE_CURRENT_BINARY_DIR}/limba_core")
-
-# Include godot-cpp
-add_subdirectory("${GODOT_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/godot-cpp")
 
 add_library(limba_godot SHARED
     src/register_types.cpp
@@ -45,7 +45,11 @@ set(DEMO_BIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/demo/bin")
 set_target_properties(limba_godot PROPERTIES
     OUTPUT_NAME "limba_godot"
     LIBRARY_OUTPUT_DIRECTORY "${DEMO_BIN_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_RELEASE "${DEMO_BIN_DIR}"
+    LIBRARY_OUTPUT_DIRECTORY_DEBUG "${DEMO_BIN_DIR}"
     RUNTIME_OUTPUT_DIRECTORY "${DEMO_BIN_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "${DEMO_BIN_DIR}"
+    RUNTIME_OUTPUT_DIRECTORY_DEBUG "${DEMO_BIN_DIR}"
 )
 if(WIN32)
     set_target_properties(limba_godot PROPERTIES PREFIX "")

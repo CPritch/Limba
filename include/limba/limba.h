@@ -37,7 +37,7 @@ extern "C" {
 #endif
 
 #define LIMBA_VERSION_MAJOR 0
-#define LIMBA_VERSION_MINOR 2
+#define LIMBA_VERSION_MINOR 1
 #define LIMBA_VERSION_PATCH 0
 
 /* Maximum L-BFGS history depth supported without dynamic inner-loop allocations. */
