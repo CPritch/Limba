@@ -11,20 +11,20 @@
 [![Backends: CPU | CUDA | Triton | GLSL | WGSL | HLSL](https://img.shields.io/badge/backends-CPU%20%7C%20CUDA%20%7C%20Triton%20%7C%20GLSL%20%7C%20WGSL%20%7C%20HLSL-2ea44f.svg)](#backends)
 [![Godot 4 GDExtension](https://img.shields.io/badge/Godot%204-GDExtension-478cbf.svg)](#godot-4-interactive-showroom)
 
-Limba is a deterministic, gradient-only implicit optimiser[^1] for soft-body and moderate-contrast cloth simulations in real-time applications and games. You bring your own energy gradients (FEM, springs, cloth, or contact barriers); Limba requires no Hessian assembly, no sparse matrices, and no graph colouring, and runs cross-vendor on CPU, CUDA, Triton, Vulkan, DirectX 12, and WebGPU.
+Limba is a deterministic, gradient-only implicit optimiser[^1] for soft-body and moderate-contrast cloth simulations in real-time applications and games. You bring your own energy gradients (FEM, springs, cloth, or contact barriers); Limba requires no Hessian assembly, no sparse matrices, and no graph colouring, and runs cross-vendor on CPU, CUDA, Triton, Vulkan, and WebGPU (with HLSL compute shaders compiled for DirectX 12).
 
 The project grew out of investigating[^2] [NeDO](https://github.com/zhojyu/nedo) and the fantastic work they have done in training a generic neural solver. Probing NeDO's small graph network (with heavy help from an agent) pointed me toward combining per-vertex curvature normalisation, 1-hop mesh smoothing, and compact L-BFGS. The NeDO paper showed classical L-BFGS trailing well behind at equal wall time; on the Warp scenes tested here, this lightweight gradient-only variant keeps pace with NeDO's 113K-parameter GNN without any neural weights, running [3.4× faster per optimiser iteration at 13K vertices](#comparison-vs-nedo-rtx-5060).
 
-It handles up to 1000:1 stiffness contrasts on volumetric soft bodies and moderate contrasts (~10:1 to 30:1) on thin cloth, along with runtime stiffness changes and sudden collision impacts. It ships as a zero-dependency C99/C++17 core (plus CUDA, Triton, and compute shader backends) and a Godot 4 showroom demo. Take a look at the showcase below to see what Limba is capable of.
+It handles 100:1 stiffness contrasts at 15 iterations (and 1000:1 at 30+ iterations) on volumetric soft bodies, and moderate contrasts (~10:1 to 30:1) on thin cloth, along with runtime stiffness changes and sudden collision impacts. It ships as a zero-dependency C99/C++17 core (plus CUDA, Triton, and compute shader backends) and a Godot 4 showroom demo. Take a look at the showcase below to see what Limba is capable of.
 
-https://github.com/user-attachments/assets/ab2c15f1-c435-4a21-87a8-b1bed13160b5
+https://github.com/user-attachments/assets/1b07c827-d5c0-470e-b2b5-a1a2ea702b5a
 
 ---
 
 ## Known Limits & Failure Modes
 
 - **Rigid engineering structures:** Limba only propagates information across one hop per iteration, so stiff, long structures behave like flexible rubber. Use rigid bodies or a direct/FEA solver instead.
-- **Extreme stiffness contrasts:** Volumetric soft bodies hold up to ~1000:1 stiffness ratios, whereas thin cloth with high in-plane vs. bending anisotropy hits a gradient-only ceiling around ~30:1 (degrading under load above that). For very stiff or high-contrast thin cloth where you already have per-constraint Hessians, small-step XPBD or Vertex Block Descent (VBD) is a better fit. Split rigid hardware into separate rigid bodies or kinematic pins.
+- **Extreme stiffness contrasts:** Volumetric soft bodies hold up at 100:1 in 15 iterations and 1000:1 in 30+ iterations (see the beam ratio table in [`RESEARCH.md`](RESEARCH.md)), whereas thin cloth with high in-plane vs. bending anisotropy hits a gradient-only ceiling around ~30:1 (degrading under load above that). For very stiff or high-contrast thin cloth, small-step XPBD (constraint-level Gauss-Seidel) or Vertex Block Descent (VBD, per-vertex Hessians with graph colouring) is a better fit. Split rigid hardware into separate rigid bodies or kinematic pins.
 - **Extreme compression:** For optimal speed Limba avoids any backtracking line-search or inversion barriers. Crushing a soft body beyond ~95% in one coarse step will likely invert tetrahedra, leaving the mesh permanently tangled and jittering after rebound. Use substeps, strain limiting, or an IPC solver instead.
 - **Fast impacts without CCD:** Limba is an optimiser, not a collision engine. If a fast collider moves beyond the cloth thickness in a single frame the object will tunnel through. Integrate continuous collision detection to aid here.
 - **Pinched multi-layer stacks:** Squeezing several stacked cloths causes competing contacts to fire at once. This causes layers to bleed through each other. Consider an IPC solver in this case.
@@ -39,7 +39,7 @@ https://github.com/user-attachments/assets/069acbe9-944f-417b-9919-465ef4cdd0c3
 
 ## Performance & Frame Budget
 
-Optimiser-only cost at **15 iterations/frame** with full active `m = 6` L-BFGS history (median of 5 warm runs; percentages are share of a 60 FPS / `16.67 ms` frame budget; reproducible via `bench_cpu_standalone`, `test_limba_cuda`, and `benchmarks/bench_gpu_scaling.py`). Your own force and collision evaluation sits on top of these numbers:
+Optimiser-only cost at **15 iterations/frame** with full active `m = 6` L-BFGS history (median of 5 warm runs; percentages are share of a 60 FPS / `16.67 ms` frame budget; reproducible via `bench_cpu_standalone`, `test_limba_cuda`, and `benchmarks/bench_gpu_scaling.py`). Your own force and collision evaluation sits on top of these numbers. *(The Vulkan columns are measured via `wgpu` in Python and include ~1 ms/frame of host command-encoding overhead; pure GPU time is roughly 1 ms lower, e.g. ~1.4 ms at 13K verts on the RTX 5060.)*
 
 | Mesh Size | CPU C++17 (Ryzen AI 9 465) | AMD Radeon 890M (Vulkan GLSL) | RTX 5060 (Vulkan GLSL) | RTX 5060 (CUDA Graph) |
 |---|---:|---:|---:|---:|
@@ -50,7 +50,7 @@ Optimiser-only cost at **15 iterations/frame** with full active `m = 6` L-BFGS h
 
 ### Comparison vs. NeDO (RTX 5060)
 
-NeDO requires NVIDIA Warp/CUDA, so this comparison is RTX 5060 only (Limba runs cross-vendor on CPU and AMD/Vulkan as above). Both solvers run in native CUDA Graph mode across the three NVIDIA Warp scenes in `benchmarks/bench_nedo_compare.py`. On the tiny 1K-vertex beams, NeDO is slightly faster in wall time (kernel-launch bound), while Limba reaches **19× lower median residual** on the 100:1 stiffness beam and **2.7× lower** on the 100:1 mass beam. On the full 1,800-step (6.0 s) 13K-vertex 5-layer cloth rollout with DAT collisions, Limba runs **3.4× faster per optimiser iteration** (`36.9 µs` vs. `125.4 µs`) and **1.14× faster end-to-end**, with lower median residual overall (`1.72e-2` vs. `3.90e-2`) though slightly higher mean residual at 15 iterations during the sphere-spin contact phase (`4.95e-2` vs. `4.66e-2`); at 20 iterations Limba beats NeDO across every phase and metric.
+NeDO requires NVIDIA Warp/CUDA, so this comparison is RTX 5060 only (Limba runs cross-vendor on CPU and AMD/Vulkan as above). Both solvers run in native CUDA Graph mode across the three NVIDIA Warp scenes in `benchmarks/bench_nedo_compare.py`. On the 153-vertex beams, NeDO is slightly faster in wall time (kernel-launch bound), while Limba reaches **19× lower median residual** on the 100:1 stiffness beam and **2.7× lower** on the 100:1 mass beam. On the full 1,800-step (6.0 s) 13K-vertex 5-layer cloth rollout with DAT collisions, Limba at 15 iterations runs **3.4× faster per optimiser iteration** (`36.9 µs` vs. `125.4 µs`) and **1.14× faster end-to-end**, with lower median residual overall (`1.72e-2` vs. `3.90e-2`) though higher mean residual (`1.56e-1` vs. `9.88e-2`, about 58% higher due to contact spikes during spin; spin-phase median `4.95e-2` vs. `4.66e-2`). At 20 iterations, Limba reaches lower residuals across both phases (`8.35e-3` median, `6.71e-2` mean) at `129 step/s` (vs. `142 step/s` for NeDO at 15 iterations).
 
 <details>
 <summary>Full NeDO vs. Limba benchmark table (RTX 5060, NVIDIA Warp scenes, native CUDA Graphs)</summary>
@@ -185,7 +185,7 @@ Validate all compute shaders locally with `python tests/validate_shaders.py`, an
 
 ## How It Works
 
-Standard L-BFGS struggles on real game assets because stiff seams, heavy attachments, and sudden collisions create sharp local stiffness jumps. Where XPBD and Vertex Block Descent (VBD) rely on per-constraint Hessians and graph colouring, Limba stays strictly gradient-only (building on Jacobi-preconditioned descent, L-BFGS for elastic simulation, and vector-free L-BFGS; see citations in [`RESEARCH.md`](RESEARCH.md)) in three lightweight steps:
+Standard L-BFGS struggles on real game assets because stiff seams, heavy attachments, and sudden collisions create sharp local stiffness jumps. Where XPBD solves individual constraints sequentially from constraint gradients (with graph colouring in parallel) and Vertex Block Descent (VBD) assembles per-vertex 3×3 Hessians with graph colouring, Limba stays strictly gradient-only across the whole mesh with zero Hessian assembly and zero graph colouring (building on Jacobi-preconditioned descent, L-BFGS for elastic simulation, and vector-free L-BFGS; see citations in [`RESEARCH.md`](RESEARCH.md)) in three lightweight steps:
 
 1. **Per-vertex stiffness tracking**: tracks each vertex's effective curvature from gradient changes relative to local neighbour strain, staying stable even when collision clamping stops a vertex dead.
 2. **1-hop mesh smoothing**: applies a symmetric, rotation-invariant 1-hop graph preconditioner weighted by that per-vertex curvature, letting forces propagate across stiff-to-soft seams without assembling a matrix.

@@ -25,9 +25,9 @@ The individual building blocks in Limba draw on a well-established line of GPU p
 - **Jacobi-preconditioned GPU descent for cloth and soft bodies:** Huamin Wang and Yin Yang, *"Descent Methods for Elastic Body Simulation on the GPU"*, ACM Transactions on Graphics (SIGGRAPH Asia 2016).
 - **L-BFGS for real-time elastic simulation:** Tiantian Liu, Sofien Bouaziz, and Ladislav Kavan, *"Quasi-Newton Methods for Real-Time Simulation of Hyperelastic Materials"*, ACM Transactions on Graphics (2017).
 - **Vector-free / scalar-loop compact L-BFGS on GPUs:** Richard H. Byrd, Jorge Nocedal, and Robert B. Schnabel, *"Representations of Quasi-Newton Matrices and Their Use in Limited Memory Methods"*, Mathematical Programming (1994); Weizhu Chen, Zhenghao Wang, and Jingren Zhou, *"Large-scale L-BFGS using MapReduce"*, NeurIPS (2014).
-- **Hessian-based local solvers (XPBD and VBD):** Miles Macklin, Matthias Müller, and Nuttapong Chentanez, *"XPBD: Position-Based Simulation of Compliant Constrained Dynamics"*, MIG (2016); Anka He Chen, Ziheng Liu, Yin Yang, and Cem Yuksel, *"Vertex Block Descent"*, ACM Transactions on Graphics (SIGGRAPH 2024).
+- **Constraint- and vertex-level local solvers (XPBD and VBD):** Miles Macklin, Matthias Müller, and Nuttapong Chentanez, *"XPBD: Position-Based Simulation of Compliant Constrained Dynamics"*, MIG (2016); Anka He Chen, Ziheng Liu, Yin Yang, and Cem Yuksel, *"Vertex Block Descent"*, ACM Transactions on Graphics (SIGGRAPH 2024).
 
-Where XPBD and Vertex Block Descent (VBD) rely on per-constraint Hessians and graph colouring (and excel on very stiff or extreme-contrast thin cloth), Limba stays strictly **gradient-only** with zero matrix assembly and zero graph colouring. In NeDO's paper, classical L-BFGS trailed far behind at equal wall time; the practical finding here is that pairing per-vertex strain-inclusive curvature tracking, a symmetric 1-hop Neumann preconditioner, and scalar-loop L-BFGS lets a ~250-line analytical optimiser keep pace with NeDO's 113K GNN on the tested Warp scenes without neural weights.
+Where XPBD solves individual constraints from constraint gradients (deliberately dropping Hessians, with graph colouring for parallel Gauss-Seidel) and Vertex Block Descent (VBD) assembles per-vertex 3×3 Hessians with graph colouring (and both excel on very stiff or extreme-contrast thin cloth), Limba stays strictly **gradient-only** across the whole mesh with zero Hessian assembly and zero graph colouring. In NeDO's paper, classical L-BFGS trailed far behind at equal wall time; the practical finding here is that pairing per-vertex strain-inclusive curvature tracking, a symmetric 1-hop Neumann preconditioner, and scalar-loop L-BFGS lets a ~250-line analytical optimiser keep pace with NeDO's 113K GNN on the tested Warp scenes without neural weights.
 
 ---
 
@@ -54,7 +54,7 @@ Given the current energy gradient $g \in \mathbb{R}^{N \times 3}$ and the actual
 **Units & Multi-Substep Preset:**
 - **World units:** Default `max_step = 0.05` and `initial_scale = 1e-4` assume **metres** (matching Godot, Unity, and Warp). For centimetre engines such as Unreal Engine, scale both by `100` (`max_step = 5.0`, `initial_scale = 1e-2`).
 - **Multi-substep preset (`limba_substep_config(dt_sub)` / `LimbaConfig.for_substep(dt_sub)`):** For rapid multi-substep cloth/contact loops (e.g. `3×5` or `5×3`), Limba provides a preset (`memory_m=2`, `eta_down=0.02`, `max_step=min(0.05, 3 * dt_sub)`) that prevents stale curvature decay between substeps without adding velocity damping.
-- **Stiffness contrast regime:** Volumetric soft bodies hold up well across `100:1` to `1000:1` stiffness contrasts. On thin cloth with extreme in-plane vs. bending anisotropy, gradient-only updates hit a practical ceiling around `~30:1` (`1%` to `3%` stretch at 15 to 30 passes), degrading under load toward `1000:1` where small-step XPBD or VBD holds tighter inextensibility.
+- **Stiffness contrast regime:** On volumetric soft bodies, Limba holds tight accuracy at `100:1` in 15 iterations and scales to `1000:1` with 30+ iterations (see Section 5). On thin cloth with extreme in-plane vs. bending anisotropy, gradient-only updates hit a practical ceiling around `~30:1` (`1%` to `3%` stretch at 15 to 30 passes), degrading under load toward `1000:1` where small-step XPBD or VBD holds tighter inextensibility.
 
 ---
 
@@ -112,6 +112,16 @@ Phase breakdown on the full 1,800-step (`6.0 s`) 5-layer cloth rollout:
 - **Drop & settle (steps 1 to 600):** median `||g||` = `3.00e-02` (NeDO 15 it) vs. `5.29e-03` (Limba 15 it) / `2.52e-03` (Limba 20 it).
 - **Sphere spin & sliding contact (steps 601 to 1800):** median `||g||` = `4.66e-02` (NeDO 15 it) vs. `4.95e-02` (Limba 15 it) / `2.32e-02` (Limba 20 it).
 
+### Volumetric Beam Stiffness-Ratio Sweep (NeDO 400 mm Layered Beam, 153 vertices)
+
+Mean per-vertex position error (and mean max/tip error in parentheses) over 240 steps against a 200-iteration/step converged reference as `band_young` contrast increases from `100:1` to `1000:1`:
+
+| Stiffness Ratio | NeDO (15 iters) | Limba (15 iters) | Limba (30 iters) |
+|---|---:|---:|---:|
+| **100:1** | `38.5 mm` (`90.5 mm` tip) | **`3.2 mm`** (`9.3 mm` tip) | **`1.0 mm`** (`2.8 mm` tip) |
+| **300:1** | `109.9 mm` (`254.5 mm` tip) | `31.2 mm` (`71.5 mm` tip) | **`1.5 mm`** (`4.6 mm` tip) |
+| **1000:1** | `183.8 mm` (`407.5 mm` tip) | `143.3 mm` (`322.5 mm` tip) | **`18.7 mm`** (`44.5 mm` tip) |
+
 ---
 
 ## 6. Cross-Vendor Optimiser Scaling (1K to 501K Vertices)
@@ -131,7 +141,7 @@ Measured optimiser-only cost at **15 iterations/frame** with full active `m = 6`
 | **100,489 verts** | `23.50 ms` (`141%`) | `16.76 ms` (`100.6%`) | `5.39 ms` (`32.3%`) | `1.65 ms` (`9.9%`) | **`1.62 ms`** (`9.7%`) |
 | **501,264 verts** | N/A | `73.68 ms` | `23.72 ms` | `14.50 ms` (`87.0%`) | **`14.23 ms`** (`85.4%`) |
 
-*(Percentages are share of a 60 FPS / `16.67 ms` frame budget. HLSL SM 6.0 and WGSL execute the same 6-dispatch algorithm and are validated for GPU execution, parity, and determinism in `tests/test_shaders_gpu.py`.)*
+*(Percentages are share of a 60 FPS / `16.67 ms` frame budget. The Vulkan columns are measured via `wgpu` in Python and include ~1 ms/frame of host command-encoding overhead; pure GPU compute time is roughly 1 ms lower, e.g. ~1.4 ms at 13K verts on the RTX 5060. HLSL SM 6.0 and WGSL execute the same 6-dispatch algorithm and are validated for GPU execution, parity, and determinism in `tests/test_shaders_gpu.py`; HLSL also compiles cleanly via DXC to DXIL for DirectX 12.)*
 
 ---
 
