@@ -11,59 +11,13 @@
 [![Backends: CPU | CUDA | Triton | GLSL | WGSL | HLSL](https://img.shields.io/badge/backends-CPU%20%7C%20CUDA%20%7C%20Triton%20%7C%20GLSL%20%7C%20WGSL%20%7C%20HLSL-2ea44f.svg)](#backends)
 [![Godot 4 GDExtension](https://img.shields.io/badge/Godot%204-GDExtension-478cbf.svg)](#godot-4-gdextension)
 
-Limba makes implicit cloth and soft-body physics fast and stable without sparse matrix assembly, linear solvers, or neural networks. Give it your mesh topology and per-vertex energy gradients each iteration; it returns stable vertex displacements in microseconds, even across **1000:1 mixed-material stiffness jumps**, live runtime stiffness changes, and sudden collision impacts.
+Limba is a deterministic optimiser[^1] for cloth and soft-body physics simulations in real-time applications and games. The project arose from investigating[^2] [NeDO](https://github.com/zhojyu/nedo) and the fantastic work they have done in training a generic neural solver. I found (with copious help from an agent) that simple per-vertex normalisation and 1-hop mesh smoothing appears to be a large aspect of what NeDO has learned.
 
----
+On the benchmark scenes provided, Limba matches or improves on NeDO without any neural weights or sparse matrices and runs [up to X× faster per iteration on large meshes](RESEARCH.md)<!-- TODO: fill exact X× and section anchor after final benchmarks -->, returning stable vertex displacements in microseconds. It handles 1000:1 stiffness jumps, runtime stiffness changes, and sudden collision impacts.
 
-## Real-Time Showcase (Limba v1.1)
+It ships as an easy-to-use, zero-dependency C99/C++17 core (plus CUDA, Triton, and compute shader backends) compatible with any engine of your choice, along with a Godot 4 demo scene for inspiration. Take a look at the showcase below to see what Limba is capable of.
 
-Every scene below runs **end-to-end in real time on GPU** (`< 16.67 ms/frame` at 60 Hz on an RTX 5060) with **0% global artificial velocity damping** and **0 inverted tetrahedra**, rendered with Blender EEVEE Next ray tracing:
-
-| Inflatable Tube Man (`3.66 ms` · 273 FPS) | Thermal Phase-Change Steel (`14.09 ms` · 71 FPS) | Rigged Runner Cloak Tear (`15.13 ms` · 66 FPS) |
-| :---: | :---: | :---: |
-| ![Wacky Waving Inflatable Tube Man](assets/showcase/tube_man.gif) | ![Thermal Phase-Change Forged Steel Bar](assets/showcase/thermal_phase.gif) | ![Rigged Runner Cloak Snag and Tear](assets/showcase/xbot_cloth_tear.gif) |
-| *`135×` live flexural stiffness wave + radial pressure cycling with zero re-factorization.* | *`394×` live SNH modulus swing (`65 MPa ↔ 165 kPa`): rigid drop, molten sag, dull quench-lock.* | *Bilateral cloth-to-cloth contact over Mixamo rig + snag-driven Griffith fracture.* |
-
-| Falling Helix Hover (`12.69 ms` · 79 FPS) | Towel Wring Supercoil (`11.50 ms` · 87 FPS) | Emerald Silk Through Gold Ring (`12.40 ms` · 81 FPS) |
-| :---: | :---: | :---: |
-| ![Falling Helix Hover](assets/showcase/slinky_hover.gif) | ![Towel Wring Supercoil](assets/showcase/towel_wring.gif) | ![Emerald Silk Through Gold Ring](assets/showcase/silk_ring.gif) |
-| *Emergent Slinky paradox: bottom turn hovers at `+0.0 mm` until the collapse wave arrives.* | *Cloth cylinder twisted past bifurcation into tight self-contacting plectoneme supercoils.* | *Thin charmeuse silk drawn by one corner through a tight 24k gold ring, blooming on exit.* |
-
-| Prestressed Saddle Canopy (`7.27 ms` · 138 FPS) | Origami Magic Ball (`10.92 ms` · 92 FPS) | Badminton Shuttlecock (`5.49 ms` · 182 FPS) |
-| :---: | :---: | :---: |
-| ![Prestressed Saddle Membrane Canopy](assets/showcase/saddle_canopy.gif) | ![Origami Magic Ball](assets/showcase/magic_ball.gif) | ![Badminton Shuttlecock on String Bed](assets/showcase/shuttlecock.gif) |
-| *Rigid and volumetric spheres launching anticlastic waves across a 4-point tensile membrane.* | *Waterbomb origami tessellation morphing `2.7×` radially/axially with crisp `C8` symmetry.* | *Coupled impact: cork base, 16 blooming feathers, and `19×19` woven string-bed pocket.* |
-
-| Giant Stockinette Knit (`10.95 ms` · 91 FPS) | Borromean Trio (`16.20 ms` · 62 FPS) | The Rattleback (`11.92 ms` · 84 FPS) |
-| :---: | :---: | :---: |
-| ![Giant Stockinette Knit Swatch](assets/showcase/giant_knit.gif) | ![Borromean Trio](assets/showcase/borromean_trio.gif) | ![The Rattleback](assets/showcase/rattleback.gif) |
-| *6 separate yarn courses (zero glue springs): fabric stretch emerges purely from yarn contact.* | *Three topologically interlocked elastomer rings squashing and rebounding without separating.* | *Asymmetric FEM celt spun the wrong way: wobbles, halts, and reverses spin direction.* |
-
-<details>
-<summary><strong>More Real-Time Showcase Demos (6)</strong></summary>
-
-| Elastic Timber Gridshell (`13.14 ms` · 76 FPS) | Torsion-Diamond Sleeve (`7.96 ms` · 126 FPS) | 24k Gold Mesh over Bronze (`13.95 ms` · 72 FPS) |
-| :---: | :---: | :---: |
-| ![Elastic Ash-Timber Gridshell](assets/showcase/gridshell.gif) | ![Torsion-Diamond Sleeve](assets/showcase/torsion_sleeve.gif) | ![24k Gold Ring-Mesh over Bronze Bust](assets/showcase/gold_mesh_bust.gif) |
-| *Flat pinned lath grid buckling cleanly upward into a double-curved architectural dome.* | *Thin backlit silicone cylinder twisting into helical Yoshimura diamond buckling patterns.* | *High-density `19,300 kg/m³` gold mesh pouring in heavy catenary folds over a bronze bust.* |
-
-| Flexure Metronome (`14.23 ms` · 70 FPS) | Soliton Bistable Arches (`12.69 ms` · 79 FPS) | 7×7 Sounding Rod Field (`9.12 ms` · 110 FPS) |
-| :---: | :---: | :---: |
-| ![Flexure Metronome](assets/showcase/flexure_metronome.gif) | ![Soliton Bistable Arch Chain](assets/showcase/soliton_arches.gif) | ![Sounding Rod Field](assets/showcase/sounding_rods.gif) |
-| *`19,300 kg/m³` tungsten bob on thin leaf flexure ticking at constant amplitude (0% damping).* | *20 coupled bistable arches propagating a self-sustaining snap-through wave down a rail.* | *49 spring-bronze Euler-Bernoulli rods clashing in a cascade of 33,742 rod-rod contacts.* |
-
-</details>
-
----
-
-## Visual Comparisons (Same 60 FPS Iteration Budget)
-
-Both scenes run **Standard L-BFGS (`m=6`)** against **Limba (`m=6`)** on the exact same forces, colliders, and iteration budget:
-
-| 1000:1 Armored Silk Banner (Wind + Sweeping Collider) | 1000:1 Gold-Trimmed Silk Canopy (Twin-Sphere Impact) |
-| :---: | :---: |
-| ![Armored Silk Banner Comparison](assets/showcase_armored_cape.gif) | ![Silk Canopy Drape Comparison](assets/showcase_silk_drape.gif) |
-| *Rigid gold border + crest stitched to soft silk (1,600 verts). L-BFGS stretches 99% and tears around the collider; Limba keeps the crest intact with 0 mm penetration.* | *2,304-vertex canopy with stiff gold border and inner ring (15 iters/frame). L-BFGS stretches 63% with quad poke-through on the spheres; Limba drapes cleanly with 0 mm penetration.* |
+<!-- TODO: Embed showcase MP4 (including side-by-side NeDO comparisons) -->
 
 ---
 
@@ -217,3 +171,6 @@ Dual-licensed for commercial and open-source use under your choice of:
 - **Apache License, Version 2.0** ([`LICENSE-APACHE`](LICENSE-APACHE)) (includes an explicit patent grant)
 
 See [`NOTICE`](NOTICE) for full acknowledgements.
+
+[^1]: <!-- TODO: Short explanation of what an optimiser is and what it isn't -->
+[^2]: I am not a physics simulation or optimisation researcher, so I defer to the experts in this space — including the [NeDO](https://github.com/zhojyu/nedo) authors and researchers like [Miles Macklin](https://mmacklin.com), [Anka He Chen](https://ankachan.github.io), and [Tiantian Liu](https://tiantianliu.cn). If they spot flaws in my maths or framing, trust their take over mine. If any group or individual would like to take ownership and responsibility of this project, I am keen to hand it over to committed FOSS developers should it prove useful.
