@@ -4,7 +4,7 @@ All three GPU compute shader backends implement the exact 6-kernel zero-host-syn
 
 ## Unified Single-Bind-Group Layout (WebGPU / Vulkan / DX12 Compatible)
 
-Every kernel uses the same 8 bindings (1 uniform buffer + 7 storage buffers), fitting within WebGPU's strict `maxStorageBuffersPerShaderStage = 8` minimum specification. You bind **one** descriptor set / bind group at startup and dispatch all 6 kernels with compute-to-compute memory barriers — zero CPU readbacks per iteration.
+Every kernel uses the same 8 bindings (1 uniform buffer + 7 storage buffers), fitting within WebGPU's strict `maxStorageBuffersPerShaderStage = 8` minimum specification. You bind **one** descriptor set / bind group at startup and dispatch all 6 kernels with compute-to-compute memory barriers, with zero CPU readbacks per iteration.
 
 | Binding | Type | Contents | Size |
 |---:|---|---|---|

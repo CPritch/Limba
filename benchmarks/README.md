@@ -4,7 +4,7 @@ This directory provides a two-tier reproducible benchmark suite:
 
 ## Tier 1: Zero-Dependency Standalone C++ Benchmark (`bench_cpu_standalone.cpp`)
 
-Requires only a C++17 compiler and CMake — no Python, PyTorch, CUDA, or external assets needed. Benchmarks **Limba (CPU SIMD/OpenMP)** head-to-head against **Gradient Descent** and **Standard L-BFGS ($m=6$)** on:
+Requires only a C++17 compiler and CMake (no Python, PyTorch, CUDA, or external assets needed). Benchmarks **Limba (CPU SIMD/OpenMP)** head-to-head against **Gradient Descent** and **Standard L-BFGS ($m=6$)** on:
 1. **2D 100:1 Stiffness-Jump PDE Quadratic** ($\kappa \approx 35,325$)
 2. **3D 100:1 Heterogeneous Nonlinear Cantilever Beam** (60 frames × 15 iters/frame)
 3. **Multi-Scale CPU Throughput Scaling** (1,024 / 5,184 / 13,225 vertices)

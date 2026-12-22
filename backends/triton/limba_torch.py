@@ -49,7 +49,7 @@ class LimbaConfig:
 
     @classmethod
     def for_substep(cls, dt_sub: float) -> "LimbaConfig":
-        """Substep-stabilized v1.1 preset (prevents stale-curvature decay blowups across substeps)."""
+        """Substep-stabilized preset (prevents stale-curvature decay blowups across substeps)."""
         max_s = min(0.05, 3.0 * float(dt_sub)) if dt_sub > 0.0 else 0.05
         return cls(memory_m=2, eta_down=0.02, max_step=max_s)
 

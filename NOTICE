@@ -1,15 +1,14 @@
-Limba — Hessian-Free Graph-Preconditioned Deformable Optimizer
+Limba: Lightweight Iterative Mesh-preconditioned BFGS Accelerator
 Copyright (c) 2026 Charles Pritchard (CPritch)
 
 This project is dual-licensed under the MIT License (LICENSE-MIT) and the
 Apache License, Version 2.0 (LICENSE-APACHE). You may choose either license
 for commercial or non-commercial use.
 
-Acknowledgements & Scientific Origins:
-The mathematical formulation of Limba was discovered through an independent
-mechanistic investigation of the Neural Deformable Optimizer (NeDO) by
-Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen (2026),
-https://github.com/zhojyu/nedo (Apache License 2.0).
+Acknowledgements & Origins:
+Limba grew out of investigations into the Neural Deformable Optimizer (NeDO)
+by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen
+(2026), https://github.com/zhojyu/nedo (Apache License 2.0).
 
-Limba contains no code, weights, or neural network architecture from NeDO; it
-is an independent, clean-room analytical optimization kernel.
+Limba contains no code, weights, assets, or neural network architecture from
+NeDO; it is an independent, clean-room analytical implementation.

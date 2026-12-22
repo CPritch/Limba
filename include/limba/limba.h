@@ -63,7 +63,7 @@ typedef struct LimbaConfig {
 LIMBA_API LimbaConfig limba_default_config(void);
 
 /*
- * Returns substep-stabilized defaults (v1.1) for multi-substep cloth & contact loops
+ * Returns substep-stabilized defaults for multi-substep cloth & contact loops
  * (memory_m=2, eta_down=0.02, max_step=min(0.05, 3.0 * dt_sub)). Prevents stale-curvature
  * decay explosions across rapid substeps (e.g. 3x5, 5x3, 5x6) without artificial damping.
  */
