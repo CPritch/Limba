@@ -1,5 +1,5 @@
 /*
- * Limba Godot 4 GDExtension — Solver-Agnostic LimbaOptimizer Resource/Object
+ * Limba Godot 4 GDExtension — LimbaOptimizer RefCounted wrapper
  * SPDX-License-Identifier: MIT OR Apache-2.0
  * Copyright (c) 2026 Charles Pritchard (CPritch)
  */
@@ -37,6 +37,8 @@ public:
     // Topology initialization
     bool setup_from_edges(int32_t num_vertices, const PackedInt32Array& edges, const PackedInt32Array& pinned_indices = PackedInt32Array());
     bool setup_from_triangles(int32_t num_vertices, const PackedInt32Array& triangles, const PackedInt32Array& pinned_indices = PackedInt32Array());
+    bool setup_from_tets(int32_t num_vertices, const PackedInt32Array& tets, const PackedInt32Array& pinned_indices = PackedInt32Array());
+    void set_pinned(const PackedInt32Array& pinned_indices);
 
     // Timestep & iteration lifecycle
     void begin_step();

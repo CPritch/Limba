@@ -27,16 +27,28 @@ add_library(limba_godot SHARED
     src/register_types.cpp
     src/limba_optimizer_node.cpp
     src/limba_cloth_mesh.cpp
+    src/limba_tube_man_mesh.cpp
+    src/limba_tear_banner_mesh.cpp
+    src/limba_jelly_pit_mesh.cpp
+    src/limba_thermal_bar_mesh.cpp
+    src/limba_saddle_canopy_mesh.cpp
+    src/limba_torsion_towel_mesh.cpp
+    src/limba_silk_ring_mesh.cpp
 )
 
 target_include_directories(limba_godot PRIVATE src)
 target_link_libraries(limba_godot PRIVATE limba::limba godot::cpp)
 
 # Match Godot's expected library naming under demo/bin/
+# Linux: liblimba_godot.so, macOS: liblimba_godot.dylib, Windows: limba_godot.dll
 set(DEMO_BIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/demo/bin")
 set_target_properties(limba_godot PROPERTIES
-    PREFIX "lib"
     OUTPUT_NAME "limba_godot"
     LIBRARY_OUTPUT_DIRECTORY "${DEMO_BIN_DIR}"
     RUNTIME_OUTPUT_DIRECTORY "${DEMO_BIN_DIR}"
 )
+if(WIN32)
+    set_target_properties(limba_godot PROPERTIES PREFIX "")
+else()
+    set_target_properties(limba_godot PROPERTIES PREFIX "lib")
+endif()

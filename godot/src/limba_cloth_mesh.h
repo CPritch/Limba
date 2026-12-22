@@ -4,11 +4,11 @@
  * Copyright (c) 2026 Charles Pritchard (CPritch)
  *
  * Features:
- *   - 8-connected mesh graph + alternating quad triangulation (eliminates grid/checkerboard modes)
- *   - Chord-sagitta skin clearance + post-step Displacement-Aware sphere projection (zero ball poke-through)
- *   - Built-in vertex-colored multi-material patterns (Armored Gold Banner, Ringed Canopy, Ribbed Sail)
+ *   - 8-connected mesh graph + alternating quad triangulation
+ *   - Sphere and floor collision clearance with post-step projection
+ *   - Built-in vertex-colored multi-material patterns (Gold Ring Canopy, Armored Crimson Banner,
+ *     Copper-Ribbed Teal, Steel-Framed Linen)
  *   - Real-time mouse interaction: raycast vertex grabbing and localized 3D force impulses
- *   - Live solver toggle between Limba (Compact L-BFGS + Whitened Neumann) and vanilla Gradient Descent
  */
 #pragma once
 
@@ -42,7 +42,7 @@ private:
     float   total_mass_          = 0.40f;
     float   base_stiffness_      = 500.0f;
     float   stiffness_contrast_  = 500.0f; // 500:1 mixed-material stiffness contrast
-    float   damping_             = 0.990f;
+    float   damping_             = 1.0f;   // 1.0 = 0% global velocity damping
     float   gravity_y_           = -9.81f;
     int32_t solver_iterations_   = 15;
     int32_t substeps_            = 2;

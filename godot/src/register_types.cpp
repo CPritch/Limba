@@ -6,6 +6,13 @@
 #include "register_types.h"
 #include "limba_optimizer_node.h"
 #include "limba_cloth_mesh.h"
+#include "limba_tube_man_mesh.h"
+#include "limba_tear_banner_mesh.h"
+#include "limba_jelly_pit_mesh.h"
+#include "limba_thermal_bar_mesh.h"
+#include "limba_saddle_canopy_mesh.h"
+#include "limba_torsion_towel_mesh.h"
+#include "limba_silk_ring_mesh.h"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/core/defs.hpp>
@@ -19,6 +26,13 @@ void initialize_limba_module(ModuleInitializationLevel p_level) {
     }
     ClassDB::register_class<LimbaOptimizer>();
     ClassDB::register_class<LimbaClothMesh>();
+    ClassDB::register_class<LimbaTubeManMesh>();
+    ClassDB::register_class<LimbaTearBannerMesh>();
+    ClassDB::register_class<LimbaJellyPitMesh>();
+    ClassDB::register_class<LimbaThermalBarMesh>();
+    ClassDB::register_class<LimbaSaddleCanopyMesh>();
+    ClassDB::register_class<LimbaTorsionTowelMesh>();
+    ClassDB::register_class<LimbaSilkRingMesh>();
 }
 
 void uninitialize_limba_module(ModuleInitializationLevel p_level) {

@@ -1,14 +1,21 @@
 ; Engine configuration file.
-; Compatible with Godot 4.5, 4.6, and 4.7+
+; Verified on Godot 4.8-stable (GDExtension ABI compatible with Godot 4.5+)
 
 config_version=5
 
 [application]
 
-config/name="Limba Deformable Physics Demo"
+config/name="Limba Physics Showroom"
 run/main_scene="res://main.tscn"
 config/features=PackedStringArray("4.5", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
 
 [rendering]
 
 renderer/rendering_method="forward_plus"
+textures/vram_compression/import_etc2_astc=true
+anti_aliasing/quality/msaa_3d=2
