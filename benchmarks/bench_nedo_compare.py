@@ -72,7 +72,7 @@ def bench_scene(
     from nedo.state import Control, History, State
 
     device = resolve_device()
-    ckpt = inference_weights(load_checkpoint(nedo_root / "checkpoints/2026-12-05.pt"))
+    ckpt = inference_weights(load_checkpoint(nedo_root / "checkpoints/2026-12-08.pt"))
     base_net = LearnedOptimizer(**ckpt["config"]["network"]).to(device).eval()
     base_net.load_state_dict(ckpt["network"])
 
@@ -104,7 +104,7 @@ def bench_scene(
 
         solver = Solver(model, base_net, scene.body_faces, config=config.solver, prescribe_pins=scene.prescribe_before_step)
         if kind == "limba_triton":
-            adapter = LimbaNeDOAdapter(len(model.rest), solver.graph, model.pinned, LimbaConfig())
+            adapter = LimbaNeDOAdapter(len(model.rest), solver.graph, model.pinned, LimbaConfig()).eval()
             solver.network = adapter
             solver._fused_cache = None
         solver.energy = with_scene_constraints(solver.energy, scene, plan)
