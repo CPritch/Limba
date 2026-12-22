@@ -1,95 +1,149 @@
-# Limba Research Notes & Benchmarks
+# Limba Notes, Formulation & Benchmarks
 
-This document collects the mathematical formulation behind **Limba**, its scientific origins in reverse-engineering [NeDO (Zhou et al., 2026)](https://github.com/zhojyu/nedo), and detailed convergence benchmarks against both classical solvers and the 113K-parameter NeDO neural optimizer.
+> [!NOTE]
+> This document leans more heavily on AI assistance than the rest of the repository due to my lack of formal background in numerical optimisation and physics simulation. However, every section, equation, and benchmark here has been worked through, checked, and understood by a human first. If you spot flaws in the maths, framing, or methodology, please open an issue; I defer to experts in this space.
 
-For practical engine integration, frame budgets, and quick-start code, see [`README.md`](README.md).
-
----
-
-## 1. Scientific Origins (Reverse-Engineering NeDO)
-
-Limba started as a mechanistic interpretability study of the **Neural Deformable Optimizer (NeDO)** by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen (2026), [`github.com/zhojyu/nedo`](https://github.com/zhojyu/nedo) (Apache-2.0).
-
-By probing, linearizing, and ablating NeDO's 113K-parameter graph neural network (`width=96`, 1-hop `MeanGraphBlock`, global axis scaling), we found that its learned update closely approximates two classical numerical operations:
-
-1. A **per-vertex dimensionless bounded secant step** that equalizes local stiffness jumps (acting like an online diagonal Hessian normalizer).
-2. A **1-hop graph smoothing pass** (roughly 75% neighbor blend, matching a single-step Neumann smoother).
-
-Starting from those findings, Limba was designed from scratch as a clean-room, analytical, SO(3)-equivariant optimization kernel. It contains no code, weights, or network architecture from NeDO.
+This file collects the background behind Limba, the mathematical steps it runs each iteration, and the full benchmark and parity tables referenced from [`README.md`](README.md).
 
 ---
 
-## 2. Mathematical Formulation
+## 1. Origins (Investigating NeDO)
 
-At each physics timestep, `begin_step()` clears the L-BFGS curvature pairs `(s_k, y_k)` so cross-frame discontinuities cannot poison the quasi-Newton model, while keeping the physical per-vertex curvature estimate $h_i$ and global Rayleigh gain warm across frames.
+Limba grew out of a series of investigations into the **Neural Deformable Optimizer (NeDO)** by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, and Anka He Chen (2026), [github.com/zhojyu/nedo](https://github.com/zhojyu/nedo) (Apache-2.0).
 
-Given the current energy gradient $g \in \mathbb{R}^{N \times 3}$ and the actual displacement $u \in \mathbb{R}^{N \times 3}$ taken on the previous iteration (including any CCD or Displacement-Aware Truncation clamping), each iteration executes four steps:
+NeDO uses a compact 113K-parameter graph neural network (`width=96`, 1-hop `MeanGraphBlock`, global axis scaling) to accelerate implicit deformable simulation. By probing, linearising, and ablating that network (with heavy agent assistance), a large share of what it appeared to have learned looked like two classical numerical steps:
 
-1. **Strain-Inclusive Online Curvature Estimate** (prevents truncation spikes when $u_i \approx 0$ at a colliding vertex while neighbors still deform):
+1. A **per-vertex bounded secant normaliser** that rescales local stiffness jumps (behaving like an online diagonal Hessian estimate).
+2. A **1-hop mesh smoothing pass** (roughly a 75% neighbour blend, similar to a single-step Neumann smoother).
+
+Limba is a clean-room, analytical, rotation-equivariant (SO(3)) implementation built around those principles plus compact L-BFGS. It contains no code, weights, or network architecture from NeDO.
+
+---
+
+## 2. Formulation
+
+At the start of each simulation timestep, `begin_step()` clears the L-BFGS curvature pairs $(s_k, y_k)$ so cross-frame discontinuities cannot pollute the quasi-Newton history, while keeping the per-vertex curvature estimate $h_i$ and global Rayleigh gain warm across frames.
+
+Given the current energy gradient $g \in \mathbb{R}^{N \times 3}$ and the actual displacement $u \in \mathbb{R}^{N \times 3}$ applied on the previous iteration (after any CCD or Displacement-Aware Truncation clamping), each iteration runs four steps:
+
+1. **Strain-Inclusive Online Curvature Estimate** (avoids stiffness spikes when $u_i \approx 0$ at a colliding vertex while neighbours still deform):
    $$\Delta_{\text{eff}}^2(i) = \|u_i\|_2^2 + c \cdot \frac{1}{|\mathcal{N}(i)|+1} \sum_{j \in \mathcal{N}(i) \cup \{i\}} \|u_i - u_j\|_2^2, \qquad h_i^{\text{obs}} = \frac{\|y_i\|_2}{\Delta_{\text{eff}}(i)}$$
    Updated in log-space with asymmetric EMA rates ($\eta_\uparrow = 0.55$, $\eta_\downarrow = 0.35$, spike snap $4\times$, $c = 1.0$).
 
-2. **Strictly SPD Whitened Symmetric Neumann Preconditioner** (1 graph gather, guaranteed $H_0 \succ 0$, SO(3)-equivariant):
+2. **Strictly SPD Whitened Symmetric Neumann Preconditioner** (1-hop graph gather, guaranteed $H_0 \succ 0$, SO(3)-equivariant):
    $$H_0 = D_h^{-1/2}\!\left(I + w\, D_{\text{deg}}^{-1/2} A D_{\text{deg}}^{-1/2}\right)\! D_h^{-1/2}, \qquad w = 0.75$$
 
-3. **Levenberg-Marquardt Damped Compact L-BFGS ($m = 6$)**:
+3. **Levenberg-Marquardt Damped Compact L-BFGS ($m = 6$, configurable up to $8$)**:
    $$\rho_k = \frac{1}{s_k^\top y_k + \lambda_{\text{lm}}\|s_k\|_2\|y_k\|_2}, \qquad \lambda_{\text{lm}} = 0.12$$
-   Evaluated using the **Byrd-Nocedal-Schnabel scalar-loop formulation**, which replaces sequential vector sweeps with small $6 \times 6$ scalar loops on GPU. This collapses the entire iteration into 6 fused compute kernels with zero host-device synchronization (fully CUDA Graph and command-buffer recordable).
+   Evaluated in the **Byrd-Nocedal-Schnabel scalar-loop form**, replacing sequential vector sweeps with small $m \times m$ scalar loops on GPU. This collapses the entire iteration into 6 compute dispatches with zero host-device syncs (CUDA Graph and Vulkan/WebGPU command-buffer safe). All GPU reductions use two-stage per-workgroup partial buffers summed in fixed ascending order (zero float atomics), giving bit-exact determinism across repeated runs on the same backend.
 
 4. **Rayleigh Scaling, Descent Safeguard, and SO(3)-Invariant Step Cap**:
    $$\gamma = \text{clip}\!\left(\frac{s_{\text{last}}^\top y_{\text{last}}}{y_{\text{last}}^\top H_0 y_{\text{last}}},\, 0.15,\, 2.5\right), \qquad \|p_i\|_2 \le \delta_{\max}$$
 
+**Multi-substep preset (`limba_substep_config(dt_sub)` / `LimbaConfig.for_substep(dt_sub)`):** For rapid multi-substep cloth/contact loops (e.g. `3×5` or `5×3`), Limba provides a preset (`memory_m=2`, `eta_down=0.02`, `max_step=min(0.05, 3 * dt_sub)`) that prevents stale curvature decay between substeps without adding velocity damping.
+
 ---
 
-## 3. Tier-1 Standalone Convergence Benchmarks (CPU)
+## 3. Test Hardware
 
-Reproducible without external dependencies via `./build/bench_cpu_standalone`:
+All numbers below were measured on the same machine:
+
+- **CPU:** AMD Ryzen AI 9 465 (10 cores / 20 threads)
+- **Integrated GPU:** AMD Radeon 880M (reported under Vulkan/RADV as `Radeon 890M Graphics (RADV STRIX1)`, Mesa `26.3.1`)
+- **Discrete GPU:** NVIDIA GeForce RTX 5060 Laptop GPU (8 GB VRAM, Blackwell `sm_120`, Driver `620.73.04`, CUDA `13.5`)
+
+---
+
+## 4. Tier-1 Standalone Convergence Benchmarks (CPU)
+
+Reproducible with zero external dependencies via `./build/bench_cpu_standalone` (C++17 Release, OpenMP):
 
 ### 2D 100:1 Stiffness-Jump PDE Quadratic (256 vertices, $\kappa \approx 35{,}325$)
 
 | Solver | Relative Energy at 15 Iters (`E15/E0`) | Relative Energy at 60 Iters (`E60/E0`) |
 |---|---:|---:|
-| Gradient Descent ($1/L$) | `9.66e-3` | `4.50e-3` |
-| Standard L-BFGS ($m=6$) | `2.29e-3` | `2.52e-5` |
-| **Limba (CPU C++17)** | **`3.42e-5`** | **`5.84e-11`** |
+| Gradient Descent ($1/L$) | `9.662e-03` | `4.499e-03` |
+| Standard L-BFGS ($m=6$) | `2.291e-03` | `2.517e-05` |
+| **Limba (CPU C++17)** | **`6.310e-05`** | **`4.126e-11`** |
 
 ### 3D 100:1 Heterogeneous Nonlinear Cantilever Beam (60 frames, 15 iters/frame)
 
 | Solver | Median `\|\|g\|\|` | Mean `\|\|g\|\|` | Total Time (60 frames) |
 |---|---:|---:|---:|
-| Gradient Descent ($1/L$) | `1.96e+3` | `1.69e+3` | `2.2 ms` |
-| Standard L-BFGS ($m=6$) | `2.91e+2` | `3.47e+2` | `6.1 ms` |
-| **Limba (CPU C++17)** | **`8.17e+1`** | **`9.27e+1`** | `17.7 ms` (`0.30 ms/frame`) |
+| Gradient Descent ($1/L$) | `1.963e+03` | `1.685e+03` | `2.74 ms` (`0.046 ms/fr`) |
+| Standard L-BFGS ($m=6$) | `2.905e+02` | `3.472e+02` | `8.38 ms` (`0.140 ms/fr`) |
+| **Limba (CPU C++17)** | **`8.031e+01`** | **`8.424e+01`** | `14.58 ms` (`0.243 ms/fr`) |
 
 ---
 
-## 4. Tier-2 Full Physics Comparison vs. NeDO (NVIDIA RTX 4060)
+## 5. Tier-2 Full Physics Comparison vs. NeDO (RTX 5060)
 
-Reproducible via [`benchmarks/bench_nedo_compare.py`](benchmarks/bench_nedo_compare.py) against an external clone of `zhojyu/nedo` running NVIDIA Warp finite-element and cloth-collision scenes.
+Reproducible via [`benchmarks/bench_nedo_compare.py`](benchmarks/bench_nedo_compare.py) against a separate clone of `zhojyu/nedo` running NVIDIA Warp scenes (NeDO is CUDA-only, so this comparison is RTX 5060 only):
 
-### 5-Layer Cloth Drape on Sphere (13,005 vertices + Displacement-Aware Truncation)
+| Scene | Solver | Iters | Median `\|\|g\|\|` | Mean `\|\|g\|\|` | Max Pen | Wall Time | Optimiser |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Beam 100:1 Stiffness** (240 steps) | NeDO (113K FP16 GNN) | 15 | `3.97e-01` | `5.51e-01` | N/A | `0.70 s` | `39.5 µs/it` |
+| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused Triton)** | 15 | **`1.74e-02`** | **`9.56e-02`** | N/A | **`0.64 s`** | `57.0 µs/it` |
+| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused Triton)** | 20 | **`7.00e-03`** | **`6.11e-02`** | N/A | `0.82 s` | `57.4 µs/it` |
+| **Beam 100:1 Mass** (240 steps) | NeDO (113K FP16 GNN) | 15 | `9.18e-04` | `2.84e-03` | N/A | `0.63 s` | `39.6 µs/it` |
+| **Beam 100:1 Mass** (240 steps) | **Limba (Fused Triton)** | 15 | **`3.58e-04`** | **`2.18e-03`** | N/A | `0.63 s` | `57.0 µs/it` |
+| **Beam 100:1 Mass** (240 steps) | **Limba (Fused Triton)** | 20 | **`3.43e-04`** | **`7.67e-04`** | N/A | `0.82 s` | `57.2 µs/it` |
+| **5-Layer Cloth + Sphere** (13K verts) | NeDO (113K FP16 GNN) | 15 | `1.85e-01` | `4.14e-01` | `0.62 mm` | `1.54 s` | `125.9 µs/it` |
+| **5-Layer Cloth + Sphere** (13K verts) | **Limba (Fused Triton)** | 15 | `3.25e-01` | `9.32e-01` | **`0.00 mm`** | `1.59 s` | **`58.4 µs/it`** |
+| **5-Layer Cloth + Sphere** (13K verts) | **Limba (Fused Triton)** | 20 | **`1.81e-01`** | **`3.18e-01`** | **`0.00 mm`** | `1.87 s` | **`57.9 µs/it`** |
 
-![5-Layer Cloth Sphere Drape Comparison](assets/cloth_sphere_5layer.gif)
+---
 
-### Quantitative Comparison vs. NeDO (113K FP16 GNN)
+## 6. Cross-Vendor Optimiser Scaling (1K to 501K Vertices)
 
-| Scene | Solver | Iterations / Frame | Median Residual | Mean Residual | Max Penetration | Optimizer Latency |
-|---|---|---:|---:|---:|---:|---:|
-| **Beam 100:1 Stiffness** (240 steps) | NeDO (113K FP16 GNN) | 15 | `3.54e-1` | `5.43e-1` | N/A | `65.5 µs/iter` |
-| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused FP32 Triton)** | 15 | **`1.44e-2`** | **`1.06e-1`** | N/A | `74.0 µs/iter` |
-| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused FP32 Triton)** | 20 | **`7.15e-3`** | **`6.14e-2`** | N/A | `74.0 µs/iter` |
-| **Beam 100:1 Mass** (240 steps) | NeDO (113K FP16 GNN) | 15 | `9.42e-4` | `2.45e-3` | N/A | `65.5 µs/iter` |
-| **Beam 100:1 Mass** (240 steps) | **Limba (Fused FP32 Triton)** | 15 | **`3.55e-4`** | **`2.35e-3`** | N/A | `74.0 µs/iter` |
-| **5-Layer Cloth + Sphere** (13K verts) | NeDO (113K FP16 GNN) | 15 | `1.91e-1` | `8.74e-1` | `2.84 mm` | `155.5 µs/iter` |
-| **5-Layer Cloth + Sphere** (13K verts) | **Limba (Fused FP32 Triton)** | 15 | `3.33e-1` | **`8.30e-1`** | **`0.75 mm`** | **`100.2 µs/iter`** |
-| **5-Layer Cloth + Sphere** (13K verts) | **Limba (Fused FP32 Triton)** | 20 | **`1.72e-1`** | **`4.52e-1`** | **`0.00 mm`** | **`100.2 µs/iter`** |
-| **5-Layer Cloth Scale** (13K verts) | **Limba (Native CUDA Graph)** | 15 | *(parity `3.9e-7`)* | *(parity `3.9e-7`)* | *(parity)* | **`14.2 µs/iter`** |
+Measured optimiser-only cost at **15 iterations/frame** (median of 5 warm runs, 8-connected grid topology).
 
-### Numerical Parity Verification
+### CPU vs. Native CUDA Graph vs. Triton
 
-| Check | Measured Error |
+| Mesh Size | CPU C++17 (Ryzen AI 9 465) | Native CUDA Graph (RTX 5060) | Triton CUDA Graph (RTX 5060) | Triton Eager (RTX 5060) |
+|---|---:|---:|---:|---:|
+| **1,024 verts** | `0.38 ms` | **`0.21 ms`** | `0.24 ms` | `0.78 ms` |
+| **5,184 verts** | `0.49 ms` | **`0.22 ms`** | `0.25 ms` | `0.79 ms` |
+| **13,225 verts** | `1.14 ms` | **`0.24 ms`** | `0.27 ms` | `0.79 ms` |
+| **50,176 verts** | `5.21 ms` | **`0.45 ms`** | `0.47 ms` | `0.79 ms` |
+| **100,489 verts** | `11.07 ms` | **`0.73 ms`** | **`0.73 ms`** | `0.79 ms` |
+| **501,264 verts** | `58.72 ms` | `6.13 ms` | **`5.87 ms`** | `5.88 ms` |
+
+### Vulkan Compute Shaders (GLSL 450 / HLSL SM 6.0 / WGSL)
+
+Single-pass Vulkan compute queue submit+sync timings (`15 iterations/frame`, deterministic two-stage reductions):
+
+#### NVIDIA GeForce RTX 5060 Laptop GPU (Vulkan)
+
+| Mesh Size | GLSL 450 | HLSL SM 6.0 (DXC) | WGSL (naga) |
+|---|---:|---:|---:|
+| **1,024 verts** | `0.61 ms` | `0.70 ms` | **`0.57 ms`** |
+| **5,184 verts** | `0.90 ms` | `0.90 ms` | **`0.88 ms`** |
+| **13,225 verts** | `1.00 ms` | `1.02 ms` | **`0.97 ms`** |
+| **50,176 verts** | `1.61 ms` | **`1.57 ms`** | `1.58 ms` |
+| **100,489 verts** | `2.72 ms` | **`2.55 ms`** | `2.69 ms` |
+| **501,264 verts** | `13.39 ms` | **`11.99 ms`** | `13.08 ms` |
+
+#### AMD Radeon 880M Integrated GPU (Vulkan RADV)
+
+| Mesh Size | GLSL 450 | HLSL SM 6.0 (DXC) | WGSL (naga) |
+|---|---:|---:|---:|
+| **1,024 verts** | **`0.72 ms`** | `0.83 ms` | `0.79 ms` |
+| **5,184 verts** | **`1.00 ms`** | `1.07 ms` | `1.03 ms` |
+| **13,225 verts** | `1.52 ms` | `1.54 ms` | **`1.51 ms`** |
+| **50,176 verts** | **`4.47 ms`** | `4.61 ms` | `4.56 ms` |
+| **100,489 verts** | **`8.22 ms`** | `8.46 ms` | `8.41 ms` |
+| **501,264 verts** | **`39.65 ms`** | `40.23 ms` | `40.22 ms` |
+
+---
+
+## 7. Numerical Parity & Determinism Verification
+
+| Check | Measured Result |
 |---|---|
-| Two-loop Limba vs. Scalar-Loop Compact L-BFGS | `1.34e-8` relative L2 |
-| CPU C++17 vs. Native CUDA (`test_limba_cuda`) | `3.86e-7` relative L2 |
-| PyTorch Reference vs. Fused Triton (`test_triton_parity.py`) | `1.06e-6` relative L2 |
-| 3D SO(3) Rotation Equivariance (`test_limba_cpu`) | `1.88e-5` relative L2 |
+| 3D SO(3) Rotation Equivariance (`test_limba_cpu`) | `8.25e-06` relative L2 |
+| CPU C++17 vs. Native CUDA (`test_limba_cuda`, iter 15) | `5.41e-07` relative L2 |
+| PyTorch Reference vs. Fused Triton (`test_triton_parity.py`, iter 15) | `1.08e-06` relative L2 |
+| PyTorch Reference vs. GLSL / HLSL / WGSL (`test_shaders_gpu.py`, `m=6` & `m=8`) | `1.48e-06` relative L2 |
+| Triton CUDA Graph Replay vs. Eager (`test_triton_parity.py`) | `0.00e+00` (`exact`) |
+| Multi-Run Bit-Exact Determinism (CUDA, Triton, GLSL, HLSL, WGSL; 32×32 & 100K) | `max_diff == 0.0` |
