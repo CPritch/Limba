@@ -36,7 +36,7 @@ jobs:
             -DLIMBA_BUILD_TESTS=ON \
             -DLIMBA_BUILD_BENCHMARKS=OFF \
             -DLIMBA_INSTALL=ON
-          cmake --build build --config Release --parallel
+          cmake --build build --config Release --parallel 4
           ctest --test-dir build -C Release --output-on-failure
 
       - name: Package SDK
@@ -121,7 +121,7 @@ jobs:
         shell: bash
         run: |
           cmake -S godot -B godot/build -DCMAKE_BUILD_TYPE=Release
-          cmake --build godot/build --config Release --parallel
+          cmake --build godot/build --config Release --parallel 4
           ls -lh "godot/demo/bin/${{ matrix.bin }}"
 
       - uses: actions/upload-artifact@v4
