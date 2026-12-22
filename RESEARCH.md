@@ -54,7 +54,7 @@ Given the current energy gradient $g \in \mathbb{R}^{N \times 3}$ and the actual
 **Units & Multi-Substep Preset:**
 - **World units:** Default `max_step = 0.05` and `initial_scale = 1e-4` assume **metres** (matching Godot, Unity, and Warp). For centimetre engines such as Unreal Engine, scale both by `100` (`max_step = 5.0`, `initial_scale = 1e-2`).
 - **Multi-substep preset (`limba_substep_config(dt_sub)` / `LimbaConfig.for_substep(dt_sub)`):** For rapid multi-substep cloth/contact loops (e.g. `3×5` or `5×3`), Limba provides a preset (`memory_m=2`, `eta_down=0.02`, `max_step=min(0.05, 3 * dt_sub)`) that prevents stale curvature decay between substeps without adding velocity damping.
-- **Stiffness contrast regime:** On volumetric soft bodies, Limba holds tight accuracy at `100:1` in 15 iterations and scales to `1000:1` with 30+ iterations (see Section 5). On thin cloth with extreme in-plane vs. bending anisotropy, gradient-only updates hit a practical ceiling around `~30:1` (`1%` to `3%` stretch at 15 to 30 passes), degrading under load toward `1000:1` where small-step XPBD or VBD holds tighter inextensibility.
+- **Stiffness contrast regime:** On volumetric soft bodies, Limba holds tight accuracy at `100:1` in 15 iterations and remains usable toward `1000:1` with 30+ iterations (see Section 5). On thin cloth with extreme in-plane vs. bending anisotropy, gradient-only updates hit a practical ceiling around `~30:1` (`1%` to `3%` stretch at 15 to 30 passes), degrading under load toward `1000:1` where small-step XPBD or VBD holds tighter inextensibility.
 
 ---
 
@@ -94,33 +94,35 @@ Physical error is measured at frame 60 against a 200-iteration/frame converged r
 
 ## 5. Tier-2 Full Physics Comparison vs. NeDO (RTX 5060)
 
-Reproducible via [`benchmarks/bench_nedo_compare.py`](benchmarks/bench_nedo_compare.py) against a separate clone of `zhojyu/nedo` running NVIDIA Warp scenes (NeDO is CUDA-only, so this comparison is RTX 5060 only). Both solvers run in native CUDA Graph mode; optimiser-only latency is timed inside a CUDA Graph over real captured warm scene inputs (with verified active `m = 6` history for Limba).
+Reproducible via [`benchmarks/bench_nedo_compare.py`](benchmarks/bench_nedo_compare.py) against a separate clone of `zhojyu/nedo` at commit `7fdfb8c` (`checkpoints/2026-12-08.pt`) running NVIDIA Warp scenes (NeDO is CUDA-only, so this comparison is RTX 5060 only). Both solvers run in native CUDA Graph mode; optimiser-only latency is timed inside a CUDA Graph over real captured warm scene inputs (with verified active `m = 6` history for Limba).
 
 | Scene | Solver | Iters | Median `\|\|g\|\|` | Mean `\|\|g\|\|` | Max Edge | Wall Speed (CUDA Graph) | Optimiser (CUDA Graph) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Beam 100:1 Stiffness** (240 steps) | NeDO (113K FP16 GNN) | 15 | `3.89e-01` | `5.60e-01` | `2.414` | **`1602 step/s`** (`0.15 s`) | **`28.6 µs/it`** |
-| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused Triton)** | 15 | **`2.06e-02`** | **`1.06e-01`** | `2.442` | `1280 step/s` (`0.19 s`) | `35.4 µs/it` |
-| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused Triton)** | 20 | **`5.68e-03`** | **`4.93e-02`** | `2.442` | `946 step/s` (`0.25 s`) | `37.0 µs/it` |
-| **Beam 100:1 Mass** (240 steps) | NeDO (113K FP16 GNN) | 15 | `9.30e-04` | `2.98e-03` | `1.031` | **`1603 step/s`** (`0.15 s`) | **`32.2 µs/it`** |
-| **Beam 100:1 Mass** (240 steps) | **Limba (Fused Triton)** | 15 | **`3.46e-04`** | **`2.22e-03`** | `1.032` | `1275 step/s` (`0.19 s`) | `35.4 µs/it` |
-| **Beam 100:1 Mass** (240 steps) | **Limba (Fused Triton)** | 20 | **`3.42e-04`** | **`8.14e-04`** | `1.031` | `948 step/s` (`0.25 s`) | `37.0 µs/it` |
-| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | NeDO (113K FP16 GNN) | 15 | `3.90e-02` | `9.88e-02` | `1.327` | `142.2 step/s` (`12.65 s`) | `125.4 µs/it` |
-| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Fused Triton)** | 15 | **`1.72e-02`** | `1.56e-01` | `1.283` | **`161.8 step/s`** (`11.12 s`) | **`36.9 µs/it`** |
-| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Fused Triton)** | 20 | **`8.35e-03`** | **`6.71e-02`** | **`1.241`** | `129.4 step/s` (`13.91 s`) | **`39.2 µs/it`** |
+| **Beam 100:1 Stiffness** (240 steps) | NeDO (113K FP16 GNN) | 15 | `3.97e-01` | `5.78e-01` | `2.412` | **`1592 step/s`** (`0.15 s`) | **`28.7 µs/it`** |
+| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused Triton)** | 15 | **`1.78e-02`** | **`1.04e-01`** | `2.441` | `1278 step/s` (`0.19 s`) | `35.5 µs/it` |
+| **Beam 100:1 Stiffness** (240 steps) | **Limba (Fused Triton)** | 20 | **`5.56e-03`** | **`9.13e-02`** | `2.442` | `952 step/s` (`0.25 s`) | `37.3 µs/it` |
+| **Beam 100:1 Mass** (240 steps) | NeDO (113K FP16 GNN) | 15 | `5.29e-04` | `2.65e-03` | `1.031` | **`1590 step/s`** (`0.15 s`) | **`31.7 µs/it`** |
+| **Beam 100:1 Mass** (240 steps) | **Limba (Fused Triton)** | 15 | **`3.53e-04`** | `2.29e-03` | `1.032` | `1271 step/s` (`0.19 s`) | `35.5 µs/it` |
+| **Beam 100:1 Mass** (240 steps) | **Limba (Fused Triton)** | 20 | **`3.36e-04`** | **`7.67e-04`** | `1.031` | `944 step/s` (`0.25 s`) | `37.3 µs/it` |
+| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | NeDO (113K FP16 GNN) | 15 | `3.33e-02` | `1.24e-01` | `1.299` | `191.1 step/s` (`9.41 s`) | `125.4 µs/it` |
+| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Fused Triton)** | 15 | **`1.78e-02`** | `1.68e-01` | `1.340` | **`229.1 step/s`** (`7.85 s`) | **`36.8 µs/it`** |
+| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Fused Triton)** | 20 | **`8.49e-03`** | **`8.00e-02`** | `1.308` | `191.3 step/s` (`9.40 s`) | **`39.1 µs/it`** |
 
 Phase breakdown on the full 1,800-step (`6.0 s`) 5-layer cloth rollout:
-- **Drop & settle (steps 1 to 600):** median `||g||` = `3.00e-02` (NeDO 15 it) vs. `5.29e-03` (Limba 15 it) / `2.52e-03` (Limba 20 it).
-- **Sphere spin & sliding contact (steps 601 to 1800):** median `||g||` = `4.66e-02` (NeDO 15 it) vs. `4.95e-02` (Limba 15 it) / `2.32e-02` (Limba 20 it).
+- **Drop & settle (steps 1 to 600):** median `||g||` = `1.93e-02` (NeDO 15 it) vs. `7.07e-03` (Limba 15 it) / `2.57e-03` (Limba 20 it).
+- **Sphere spin & sliding contact (steps 601 to 1800):** median `||g||` = `4.68e-02` (NeDO 15 it) vs. `4.93e-02` (Limba 15 it) / `2.14e-02` (Limba 20 it).
 
 ### Volumetric Beam Stiffness-Ratio Sweep (NeDO 400 mm Layered Beam, 153 vertices)
 
-Mean per-vertex position error (and mean max/tip error in parentheses) over 240 steps against a 200-iteration/step converged reference as `band_young` contrast increases from `100:1` to `1000:1`:
+Reproducible via [`benchmarks/bench_beam_stiffness_sweep.py`](benchmarks/bench_beam_stiffness_sweep.py). Mean per-vertex position error (and mean max/tip error in parentheses) over 240 steps against a 200-iteration/step Limba reference as `band_young` contrast increases from `100:1` to `1000:1`:
 
-| Stiffness Ratio | NeDO (15 iters) | Limba (15 iters) | Limba (30 iters) |
-|---|---:|---:|---:|
-| **100:1** | `38.5 mm` (`90.5 mm` tip) | **`3.2 mm`** (`9.3 mm` tip) | **`1.0 mm`** (`2.8 mm` tip) |
-| **300:1** | `109.9 mm` (`254.5 mm` tip) | `31.2 mm` (`71.5 mm` tip) | **`1.5 mm`** (`4.6 mm` tip) |
-| **1000:1** | `183.8 mm` (`407.5 mm` tip) | `143.3 mm` (`322.5 mm` tip) | **`18.7 mm`** (`44.5 mm` tip) |
+| Stiffness Ratio | NeDO (15 iters) | NeDO (30 iters) | Limba (15 iters) | Limba (30 iters) |
+|---|---:|---:|---:|---:|
+| **100:1** | `40.7 mm` (`94.5 mm` tip) | `14.7 mm` (`34.4 mm` tip) | **`2.5 mm`** (`7.6 mm` tip) | **`1.1 mm`** (`3.0 mm` tip) |
+| **300:1** | `115.8 mm` (`263.9 mm` tip) | `62.3 mm` (`143.3 mm` tip) | `33.7 mm` (`77.1 mm` tip) | **`2.1 mm`** (`6.1 mm` tip) |
+| **1000:1** *(approx.)* | `199.7 mm` (`417.7 mm` tip) | `150.5 mm` (`339.2 mm` tip) | `139.5 mm` (`313.8 mm` tip) | **`21.0 mm`** (`49.4 mm` tip) |
+
+*(Reference cross-check: a 200-iteration/step NeDO reference agrees with the 200-iteration Limba reference to `0.19 mm` mean error at `100:1` and `3.03 mm` at `300:1`. At `1000:1`, the two 200-iteration references diverge by `28.0 mm`, so the `1000:1` row is approximate; measured against the NeDO-200 reference, Limba-30 is `9.4 mm` vs. NeDO-30 `125.8 mm`.)*
 
 ---
 

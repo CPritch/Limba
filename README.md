@@ -15,7 +15,7 @@ Limba is a deterministic, gradient-only implicit optimiser[^1] for soft-body and
 
 The project grew out of investigating[^2] [NeDO](https://github.com/zhojyu/nedo) and the fantastic work they have done in training a generic neural solver. Probing NeDO's small graph network (with heavy help from an agent) pointed me toward combining per-vertex curvature normalisation, 1-hop mesh smoothing, and compact L-BFGS. The NeDO paper showed classical L-BFGS trailing well behind at equal wall time; on the Warp scenes tested here, this lightweight gradient-only variant keeps pace with NeDO's 113K-parameter GNN without any neural weights, running [3.4× faster per optimiser iteration at 13K vertices](#comparison-vs-nedo-rtx-5060).
 
-It handles 100:1 stiffness contrasts at 15 iterations (and 1000:1 at 30+ iterations) on volumetric soft bodies, and moderate contrasts (~10:1 to 30:1) on thin cloth, along with runtime stiffness changes and sudden collision impacts. It ships as a zero-dependency C99/C++17 core (plus CUDA, Triton, and compute shader backends) and a Godot 4 showroom demo. Take a look at the showcase below to see what Limba is capable of.
+It handles 100:1 stiffness contrasts at 15 iterations (and up to ~1000:1 at 30+ iterations) on volumetric soft bodies, and moderate contrasts (~10:1 to 30:1) on thin cloth, along with runtime stiffness changes and sudden collision impacts. It ships as a zero-dependency C99/C++17 core (plus CUDA, Triton, and compute shader backends) and a Godot 4 showroom demo. Take a look at the showcase below to see what Limba is capable of.
 
 https://github.com/user-attachments/assets/1b07c827-d5c0-470e-b2b5-a1a2ea702b5a
 
@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/1b07c827-d5c0-470e-b2b5-a1a2ea702b5a
 ## Known Limits & Failure Modes
 
 - **Rigid engineering structures:** Limba only propagates information across one hop per iteration, so stiff, long structures behave like flexible rubber. Use rigid bodies or a direct/FEA solver instead.
-- **Extreme stiffness contrasts:** Volumetric soft bodies hold up at 100:1 in 15 iterations and 1000:1 in 30+ iterations (see the beam ratio table in [`RESEARCH.md`](RESEARCH.md)), whereas thin cloth with high in-plane vs. bending anisotropy hits a gradient-only ceiling around ~30:1 (degrading under load above that). For very stiff or high-contrast thin cloth, small-step XPBD (constraint-level Gauss-Seidel) or Vertex Block Descent (VBD, per-vertex Hessians with graph colouring) is a better fit. Split rigid hardware into separate rigid bodies or kinematic pins.
+- **Extreme stiffness contrasts:** Volumetric soft bodies hold up well at 100:1 in 15 iterations and degrade gradually toward 1000:1 unless given 30+ iterations (see the beam ratio table in [`RESEARCH.md`](RESEARCH.md)), whereas thin cloth with high in-plane vs. bending anisotropy hits a gradient-only ceiling around ~30:1 (degrading under load above that). For very stiff or high-contrast thin cloth, small-step XPBD (constraint-level Gauss-Seidel) or Vertex Block Descent (VBD, per-vertex Hessians with graph colouring) is a better fit. Split rigid hardware into separate rigid bodies or kinematic pins.
 - **Extreme compression:** For optimal speed Limba avoids any backtracking line-search or inversion barriers. Crushing a soft body beyond ~95% in one coarse step will likely invert tetrahedra, leaving the mesh permanently tangled and jittering after rebound. Use substeps, strain limiting, or an IPC solver instead.
 - **Fast impacts without CCD:** Limba is an optimiser, not a collision engine. If a fast collider moves beyond the cloth thickness in a single frame the object will tunnel through. Integrate continuous collision detection to aid here.
 - **Pinched multi-layer stacks:** Squeezing several stacked cloths causes competing contacts to fire at once. This causes layers to bleed through each other. Consider an IPC solver in this case.
@@ -50,22 +50,22 @@ Optimiser-only cost at **15 iterations/frame** with full active `m = 6` L-BFGS h
 
 ### Comparison vs. NeDO (RTX 5060)
 
-NeDO requires NVIDIA Warp/CUDA, so this comparison is RTX 5060 only (Limba runs cross-vendor on CPU and AMD/Vulkan as above). Both solvers run in native CUDA Graph mode across the three NVIDIA Warp scenes in `benchmarks/bench_nedo_compare.py`. On the 153-vertex beams, NeDO is slightly faster in wall time (kernel-launch bound), while Limba reaches **19× lower median residual** on the 100:1 stiffness beam and **2.7× lower** on the 100:1 mass beam. On the full 1,800-step (6.0 s) 13K-vertex 5-layer cloth rollout with DAT collisions, Limba at 15 iterations runs **3.4× faster per optimiser iteration** (`36.9 µs` vs. `125.4 µs`) and **1.14× faster end-to-end**, with lower median residual overall (`1.72e-2` vs. `3.90e-2`) though higher mean residual (`1.56e-1` vs. `9.88e-2`, about 58% higher due to contact spikes during spin; spin-phase median `4.95e-2` vs. `4.66e-2`). At 20 iterations, Limba reaches lower residuals across both phases (`8.35e-3` median, `6.71e-2` mean) at `129 step/s` (vs. `142 step/s` for NeDO at 15 iterations).
+NeDO requires NVIDIA Warp/CUDA, so this comparison is RTX 5060 only (Limba runs cross-vendor on CPU and AMD/Vulkan as above). Both solvers run in native CUDA Graph mode against `zhojyu/nedo` commit `7fdfb8c` (`checkpoints/2026-12-08.pt`) across the three NVIDIA Warp scenes in `benchmarks/bench_nedo_compare.py`. On the 153-vertex beams, NeDO is slightly faster in wall time (kernel-launch bound), while Limba reaches **22× lower median residual** on the 100:1 stiffness beam and **1.5× lower median** (with roughly tied mean) on the 100:1 mass beam. On the full 1,800-step (6.0 s) 13K-vertex 5-layer cloth rollout with DAT collisions, Limba at 15 iterations runs **3.4× faster per optimiser iteration** (`36.8 µs` vs. `125.4 µs`) and **1.20× faster end-to-end** (`229` vs. `191 step/s`), with lower median residual overall (`1.78e-2` vs. `3.33e-2`), a higher mean residual (`1.68e-1` vs. `1.24e-1`, due to contact spikes during spin), and a roughly tied spin-phase median (`4.93e-2` vs. `4.68e-2`). At 20 iterations, Limba matches NeDO-15's end-to-end wall speed (`191 step/s`) while reaching lower median and mean residuals across both phases (`8.49e-3` median, `8.00e-2` mean).
 
 <details>
-<summary>Full NeDO vs. Limba benchmark table (RTX 5060, NVIDIA Warp scenes, native CUDA Graphs)</summary>
+<summary>Full NeDO vs. Limba benchmark table (RTX 5060, NVIDIA Warp scenes, NeDO 7fdfb8c, native CUDA Graphs)</summary>
 
 | Scene | Solver | Iters | Median `\|\|g\|\|` | Mean `\|\|g\|\|` | Max Edge | Wall Speed (CUDA Graph) | Optimiser (CUDA Graph) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| **Beam 100:1 Stiffness** (240 steps) | NeDO (113K FP16 GNN) | 15 | `3.89e-01` | `5.60e-01` | `2.414` | **`1602 step/s`** (`0.15 s`) | **`28.6 µs/it`** |
-| **Beam 100:1 Stiffness** (240 steps) | **Limba (Triton)** | 15 | **`2.06e-02`** | **`1.06e-01`** | `2.442` | `1280 step/s` (`0.19 s`) | `35.4 µs/it` |
-| **Beam 100:1 Stiffness** (240 steps) | **Limba (Triton)** | 20 | **`5.68e-03`** | **`4.93e-02`** | `2.442` | `946 step/s` (`0.25 s`) | `37.0 µs/it` |
-| **Beam 100:1 Mass** (240 steps) | NeDO (113K FP16 GNN) | 15 | `9.30e-04` | `2.98e-03` | `1.031` | **`1603 step/s`** (`0.15 s`) | **`32.2 µs/it`** |
-| **Beam 100:1 Mass** (240 steps) | **Limba (Triton)** | 15 | **`3.46e-04`** | **`2.22e-03`** | `1.032` | `1275 step/s` (`0.19 s`) | `35.4 µs/it` |
-| **Beam 100:1 Mass** (240 steps) | **Limba (Triton)** | 20 | **`3.42e-04`** | **`8.14e-04`** | `1.031` | `948 step/s` (`0.25 s`) | `37.0 µs/it` |
-| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | NeDO (113K FP16 GNN) | 15 | `3.90e-02` | `9.88e-02` | `1.327` | `142.2 step/s` (`12.65 s`) | `125.4 µs/it` |
-| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Triton)** | 15 | **`1.72e-02`** | `1.56e-01` | `1.283` | **`161.8 step/s`** (`11.12 s`) | **`36.9 µs/it`** |
-| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Triton)** | 20 | **`8.35e-03`** | **`6.71e-02`** | **`1.241`** | `129.4 step/s` (`13.91 s`) | **`39.2 µs/it`** |
+| **Beam 100:1 Stiffness** (240 steps) | NeDO (113K FP16 GNN) | 15 | `3.97e-01` | `5.78e-01` | `2.412` | **`1592 step/s`** (`0.15 s`) | **`28.7 µs/it`** |
+| **Beam 100:1 Stiffness** (240 steps) | **Limba (Triton)** | 15 | **`1.78e-02`** | **`1.04e-01`** | `2.441` | `1278 step/s` (`0.19 s`) | `35.5 µs/it` |
+| **Beam 100:1 Stiffness** (240 steps) | **Limba (Triton)** | 20 | **`5.56e-03`** | **`9.13e-02`** | `2.442` | `952 step/s` (`0.25 s`) | `37.3 µs/it` |
+| **Beam 100:1 Mass** (240 steps) | NeDO (113K FP16 GNN) | 15 | `5.29e-04` | `2.65e-03` | `1.031` | **`1590 step/s`** (`0.15 s`) | **`31.7 µs/it`** |
+| **Beam 100:1 Mass** (240 steps) | **Limba (Triton)** | 15 | **`3.53e-04`** | `2.29e-03` | `1.032` | `1271 step/s` (`0.19 s`) | `35.5 µs/it` |
+| **Beam 100:1 Mass** (240 steps) | **Limba (Triton)** | 20 | **`3.36e-04`** | **`7.67e-04`** | `1.031` | `944 step/s` (`0.25 s`) | `37.3 µs/it` |
+| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | NeDO (113K FP16 GNN) | 15 | `3.33e-02` | `1.24e-01` | `1.299` | `191.1 step/s` (`9.41 s`) | `125.4 µs/it` |
+| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Triton)** | 15 | **`1.78e-02`** | `1.68e-01` | `1.340` | **`229.1 step/s`** (`7.85 s`) | **`36.8 µs/it`** |
+| **5-Layer Cloth + Sphere** (13K verts, 1,800 steps) | **Limba (Triton)** | 20 | **`8.49e-03`** | **`8.00e-02`** | `1.308` | `191.3 step/s` (`9.40 s`) | **`39.1 µs/it`** |
 
 </details>
 
