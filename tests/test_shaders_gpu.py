@@ -173,7 +173,9 @@ class ShaderLimbaRunner:
         st_init = np.zeros(ST_HDR + 79 * n, dtype=np.float32)
         st_init[3] = 1.0 / (1.0 + cfg.neumann_w)
         st_init[ST_HDR : ST_HDR + n] = 1.0
-        self.buf_st = device.create_buffer_with_data(data=st_init.tobytes(), usage=wgpu.BufferUsage.STORAGE)
+        self.buf_st = device.create_buffer_with_data(
+            data=st_init.tobytes(), usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC
+        )
 
         red_init = np.zeros(RED_SIZE + RED_SIZE * self.num_groups, dtype=np.float32)
         self.buf_red = device.create_buffer_with_data(data=red_init.tobytes(), usage=wgpu.BufferUsage.STORAGE)
@@ -304,22 +306,25 @@ def verify_backend(
         assert max_rel15 < 1e-4, f"{label} m={mem_m} parity failed: max_rel15={max_rel15}"
         assert e_gpu < 5e-4, f"{label} m={mem_m} convergence failed: E60/E0={e_gpu}"
 
-    # 2. Multi-block (32x32 = 1024 verts = 8 workgroups) 3-run bit-exact determinism
+    # 2. Multi-block (32x32 = 1024 verts = 8 workgroups) 5-run bit-exact determinism with active m=6 history
     dn, drp, dnb, dpin, dH, dx0 = build_grid(32, 32)
-    dcfg = LimbaConfig.for_substep(1.0 / 300.0)
+    dcfg = LimbaConfig(memory_m=6, max_step=1.0)
     runs = []
-    for _ in range(3):
+    for _ in range(5):
         runner = ShaderLimbaRunner(device, modules, dn, drp, dnb, dpin, dcfg, ro_as_rw=ro_as_rw)
         x = dx0.copy()
-        for _step in range(3):
-            runner.begin_step()
-            for _it in range(6):
-                x = x + runner.iterate(dH @ x)
+        runner.begin_step()
+        for _it in range(15):
+            x = x + runner.iterate(dH @ x)
+        st_raw = device.queue.read_buffer(runner.buf_st, 0, 16)
+        hist_len = int(np.frombuffer(st_raw, dtype=np.float32)[2])
+        assert hist_len == dcfg.memory_m, f"{label} expected active hist_len={dcfg.memory_m}, got {hist_len}"
         runs.append(x)
-    assert np.array_equal(runs[0], runs[1]) and np.array_equal(runs[0], runs[2]), (
-        f"{label} non-deterministic: max_diff={np.max(np.abs(runs[0] - runs[1])):.3e}"
-    )
-    print(f"  [{label:4s} det] 32x32 (8 workgroups) 3 runs bit-exact (max_diff=0.0) OK")
+    for ri in range(1, len(runs)):
+        assert np.array_equal(runs[0], runs[ri]), (
+            f"{label} non-deterministic on run {ri}: max_diff={np.max(np.abs(runs[0] - runs[ri])):.3e}"
+        )
+    print(f"  [{label:4s} det] 32x32 (8 workgroups, 5 runs, hist_len={dcfg.memory_m}) bit-exact (max_diff=0.0) OK")
 
 
 def main() -> int:

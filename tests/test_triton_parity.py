@@ -247,7 +247,7 @@ def test_memory_m8_safety_and_aliasing():
     rel = (x_t - x_k).norm().item() / (x_t.norm().item() + 1e-12)
     assert rel < 1e-4, f"m=8 + asym CSR + set_pinned/set_config parity failed: rel={rel}"
 
-    # 4. Large-mesh (100,489 verts = 786 blocks) bit-exact determinism (A13)
+    # 4. Large-mesh (100,489 verts = 786 blocks) bit-exact determinism with active m=6 history (10 runs)
     side = 317
     ln = side * side
     idx = torch.arange(ln, device=device, dtype=torch.int64)
@@ -264,18 +264,46 @@ def test_memory_m8_safety_and_aliasing():
     lrp = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
     lpin = torch.zeros(ln, dtype=torch.bool, device=device)
     lpin[:side] = True
+
+    k_row = torch.where(torch.arange(side, device=device) >= side // 2, 100.0, 1.0)[:, None, None]
+
+    def eval_grid_quad(x_flat: torch.Tensor) -> torch.Tensor:
+        xg = x_flat.view(side, side, 3)
+        gg = 1e-2 * xg
+        diff_x = xg[1:] - xg[:-1]
+        kx = k_row[:-1]
+        gg[:-1] -= kx * diff_x
+        gg[1:] += kx * diff_x
+        diff_y = xg[:, 1:] - xg[:, :-1]
+        gg[:, :-1] -= k_row * diff_y
+        gg[:, 1:] += k_row * diff_y
+        return gg.reshape(ln, 3)
+
     torch.manual_seed(17)
-    lg = torch.randn(ln, 3, device=device) * 0.1
+    gx_l = torch.linspace(0, 1, side, device=device)[:, None].expand(side, side).reshape(-1)
+    gy_l = torch.linspace(0, 1, side, device=device)[None, :].expand(side, side).reshape(-1)
+    lx0 = torch.stack([0.1 * gx_l**2, 0.1 * torch.sin(math.pi * gy_l) * gx_l, 0.05 * gx_l], dim=-1) + 0.01 * torch.randn(ln, 3, device=device)
+    lx0[lpin] = 0.0
+    lcfg = LimbaConfig(max_step=1.0)
     outs = []
-    for _ in range(2):
-        lopt = LimbaTriton(ln, lrp, lnb, lpin, LimbaConfig())
+    hist_lens = []
+    for _ in range(10):
+        lopt = LimbaTriton(ln, lrp, lnb, lpin, lcfg)
         lopt.begin_step()
-        out_buf = torch.empty_like(lg)
-        for _it in range(10):
+        lx = lx0.clone()
+        out_buf = torch.empty_like(lx)
+        for _it in range(15):
+            lg = eval_grid_quad(lx)
             lopt.iterate(lg, out=out_buf)
-        outs.append(out_buf)
-    assert torch.equal(outs[0], outs[1]), "Large-mesh 100K Triton output must be bit-exact deterministic"
-    print(f"[Triton m=8 + safety + 100K det] rel_err={rel:.3e}, 100K max_diff=0.0 PASSED!")
+            lx.add_(out_buf)
+        hist_lens.append(int(lopt.st[2].item()))
+        outs.append(lx)
+    assert all(h == lcfg.memory_m for h in hist_lens), f"Expected full L-BFGS history m={lcfg.memory_m}, got {hist_lens}"
+    for ri in range(1, len(outs)):
+        assert torch.equal(outs[0], outs[ri]), (
+            f"Large-mesh 100K Triton run {ri} diverged: max_diff={(outs[0] - outs[ri]).abs().max().item():.3e}"
+        )
+    print(f"[Triton m=8 + safety + 100K det] rel_err={rel:.3e}, 100K (10 runs, hist_len={hist_lens[0]}) max_diff=0.0 PASSED!")
 
 
 if __name__ == "__main__":

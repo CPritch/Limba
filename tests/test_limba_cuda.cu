@@ -65,6 +65,54 @@ static double eval_quad(int n, const std::vector<int32_t>& edges, const std::vec
     return e;
 }
 
+__global__ void k_eval_quad_grid(
+    const float* __restrict__ x, float* __restrict__ g, int nx, int ny, float jump
+) {
+    const int u = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n = nx * ny;
+    if (u >= n) return;
+    const int i = u / ny;
+    const int j = u % ny;
+    const float k_self = (i >= nx / 2) ? jump : 1.0f;
+    const float k_left = (i - 1 >= nx / 2) ? jump : 1.0f;
+
+    float x0 = x[3 * u + 0], x1 = x[3 * u + 1], x2 = x[3 * u + 2];
+    float g0 = 1e-2f * x0, g1 = 1e-2f * x1, g2 = 1e-2f * x2;
+
+    if (i + 1 < nx) {
+        int v = (i + 1) * ny + j;
+        g0 += k_self * (x0 - x[3 * v + 0]);
+        g1 += k_self * (x1 - x[3 * v + 1]);
+        g2 += k_self * (x2 - x[3 * v + 2]);
+    }
+    if (i > 0) {
+        int v = (i - 1) * ny + j;
+        g0 += k_left * (x0 - x[3 * v + 0]);
+        g1 += k_left * (x1 - x[3 * v + 1]);
+        g2 += k_left * (x2 - x[3 * v + 2]);
+    }
+    if (j + 1 < ny) {
+        int v = i * ny + (j + 1);
+        g0 += k_self * (x0 - x[3 * v + 0]);
+        g1 += k_self * (x1 - x[3 * v + 1]);
+        g2 += k_self * (x2 - x[3 * v + 2]);
+    }
+    if (j > 0) {
+        int v = i * ny + (j - 1);
+        g0 += k_self * (x0 - x[3 * v + 0]);
+        g1 += k_self * (x1 - x[3 * v + 1]);
+        g2 += k_self * (x2 - x[3 * v + 2]);
+    }
+    g[3 * u + 0] = g0;
+    g[3 * u + 1] = g1;
+    g[3 * u + 2] = g2;
+}
+
+__global__ void k_add_inplace(float* __restrict__ x, const float* __restrict__ d, int count) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) x[idx] += d[idx];
+}
+
 int main() {
     // 1. Parity vs CPU C99 on 16x16 100:1 jump quadratic (kappa = 35,325)
     std::vector<int32_t> rp, nb, edges;
@@ -268,36 +316,89 @@ int main() {
         limba_cuda_destroy(g8);
     }
 
-    // 1d. Large-mesh (100,489 verts = 786 blocks) bit-exact determinism test (A13)
+    // 1d. Large-mesh (100,489 verts = 786 blocks) bit-exact determinism with active m=6 history (20 runs)
     {
+        const int side = 317;
+        const int ln = side * side;
         std::vector<int32_t> lrp, lnb, led;
         std::vector<uint8_t> lpin;
         std::vector<float> lek;
-        build_grid(317, 317, 100.0f, lrp, lnb, lpin, led, lek);
-        const int ln = 317 * 317;
-        std::vector<float> hg(3 * ln);
+        build_grid(side, side, 100.0f, lrp, lnb, lpin, led, lek);
+
+        std::vector<float> lx0(3 * ln, 0.0f);
         std::mt19937 lrng(17);
-        for (int i = 0; i < 3 * ln; ++i) hg[i] = nd(lrng);
-        std::vector<float> out0(3 * ln), out1(3 * ln);
-        for (int run = 0; run < 2; ++run) {
-            LimbaCudaContext* lctx = limba_cuda_create_from_csr(ln, lrp.data(), lnb.data(), lpin.data(), nullptr);
-            float *bg = nullptr, *bd = nullptr;
-            cudaMalloc(&bg, 3 * ln * sizeof(float));
-            cudaMalloc(&bd, 3 * ln * sizeof(float));
-            cudaMemcpy(bg, hg.data(), 3 * ln * sizeof(float), cudaMemcpyHostToDevice);
-            limba_cuda_begin_step(lctx, 0);
-            for (int it = 0; it < 10; ++it) limba_cuda_iterate(lctx, bg, nullptr, bd, 0);
-            cudaMemcpy(run == 0 ? out0.data() : out1.data(), bd, 3 * ln * sizeof(float), cudaMemcpyDeviceToHost);
-            cudaFree(bg); cudaFree(bd);
-            limba_cuda_destroy(lctx);
+        for (int i = 0; i < side; ++i) {
+            float gx = i / static_cast<float>(side - 1);
+            for (int j = 0; j < side; ++j) {
+                float gy = j / static_cast<float>(side - 1);
+                int u = i * side + j;
+                if (!lpin[u]) {
+                    lx0[3 * u + 0] = 0.1f * gx * gx + nd(lrng);
+                    lx0[3 * u + 1] = 0.1f * std::sin(3.14159265f * gy) * gx + nd(lrng);
+                    lx0[3 * u + 2] = 0.05f * gx + nd(lrng);
+                }
+            }
         }
-        float max_diff = 0.0f;
-        for (int i = 0; i < 3 * ln; ++i) max_diff = std::max(max_diff, std::fabs(out0[i] - out1[i]));
-        if (max_diff != 0.0f) {
-            std::fprintf(stderr, "CUDA LARGE-MESH DETERMINISM FAILED: max_diff=%.3e\n", max_diff);
+
+        LimbaConfig lcfg = limba_default_config();
+        lcfg.max_step = 1.0f;
+
+        std::vector<float> ref_out(3 * ln), cur_out(3 * ln);
+        float *dx = nullptr, *dg_l = nullptr, *dd_l = nullptr;
+        cudaMalloc(&dx, 3 * ln * sizeof(float));
+        cudaMalloc(&dg_l, 3 * ln * sizeof(float));
+        cudaMalloc(&dd_l, 3 * ln * sizeof(float));
+
+        const int blocks_v = (ln + 255) / 256;
+        const int blocks_3v = (3 * ln + 255) / 256;
+        int divergences = 0;
+        for (int run = 0; run < 20; ++run) {
+            LimbaCudaContext* lctx = limba_cuda_create_from_csr(ln, lrp.data(), lnb.data(), lpin.data(), &lcfg);
+            cudaMemcpy(dx, lx0.data(), 3 * ln * sizeof(float), cudaMemcpyHostToDevice);
+            limba_cuda_begin_step(lctx, 0);
+            for (int it = 0; it < 15; ++it) {
+                k_eval_quad_grid<<<blocks_v, 256>>>(dx, dg_l, side, side, 100.0f);
+                limba_cuda_iterate(lctx, dg_l, nullptr, dd_l, 0);
+                k_add_inplace<<<blocks_3v, 256>>>(dx, dd_l, 3 * ln);
+            }
+            cudaMemcpy(run == 0 ? ref_out.data() : cur_out.data(), dx, 3 * ln * sizeof(float), cudaMemcpyDeviceToHost);
+            limba_cuda_destroy(lctx);
+            if (run > 0) {
+                float max_diff = 0.0f;
+                for (int i = 0; i < 3 * ln; ++i) max_diff = std::max(max_diff, std::fabs(ref_out[i] - cur_out[i]));
+                if (max_diff != 0.0f) {
+                    ++divergences;
+                    std::fprintf(stderr, "CUDA 100K DETERMINISM RUN %d DIVERGED: max_diff=%.3e\n", run, max_diff);
+                }
+            }
+        }
+        cudaFree(dx); cudaFree(dg_l); cudaFree(dd_l);
+
+        // Verify real convergence & CPU parity at 100K with full m=6 history
+        std::vector<float> lcpu_x = lx0, lcpu_g(3 * ln), lcpu_d(3 * ln);
+        const double le0 = eval_quad(ln, led, lek, lcpu_x, lcpu_g);
+        auto lcpu = limba::Optimizer::from_csr(ln, lrp.data(), lnb.data(), lpin.data(), &lcfg);
+        lcpu.begin_step();
+        for (int it = 0; it < 15; ++it) {
+            eval_quad(ln, led, lek, lcpu_x, lcpu_g);
+            lcpu.iterate(lcpu_g.data(), nullptr, lcpu_d.data());
+            for (int i = 0; i < 3 * ln; ++i) lcpu_x[i] += lcpu_d[i];
+        }
+        const double le15_cpu = eval_quad(ln, led, lek, lcpu_x, lcpu_g);
+        const double le15 = eval_quad(ln, led, lek, ref_out, lcpu_g);
+        double le2 = 0.0, lr2 = 0.0;
+        for (int i = 0; i < 3 * ln; ++i) {
+            double df = lcpu_x[i] - ref_out[i];
+            le2 += df * df;
+            lr2 += static_cast<double>(lcpu_x[i]) * lcpu_x[i];
+        }
+        const double lrel = std::sqrt(le2 / (lr2 + 1e-30));
+        std::printf("[CUDA 100K Active-History Det & Parity] 20 runs: %d/20 diverged | E15/E0 cpu=%.3e gpu=%.3e | CPU rel_err=%.3e\n",
+                    divergences, le15_cpu / le0, le15 / le0, lrel);
+        if (divergences != 0 || lrel > 1e-3 || le15 / le0 > 0.5) {
+            std::fprintf(stderr, "CUDA 100K ACTIVE-HISTORY DETERMINISM/PARITY FAILED!\n");
             return 1;
         }
-        std::printf("[CUDA Large-Mesh Determinism 100K] 2 runs bit-exact (max_diff=0.0)\n");
     }
 
     // 2. Native CUDA Microbenchmark at 1,024 / 5,184 / 13,225 vertices (eager & CUDA-Graph!)
