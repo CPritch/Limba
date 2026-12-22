@@ -4,7 +4,7 @@
 
 # Limba
 
-**Lightweight Iterative Mesh-preconditioned BFGS Accelerator**
+**Lightweight Iterative Mesh-preconditioned BFGS Accelerator** | [WEB DEMO](https://cpritch.github.io/Limba/)
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![C99 / C++17](https://img.shields.io/badge/core-C99%20%2F%20C%2B%2B17-00599C.svg)](#quick-start)
