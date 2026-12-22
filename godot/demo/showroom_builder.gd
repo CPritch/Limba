@@ -1262,6 +1262,10 @@ static func build_silk_ring_station(parent: Node3D) -> Dictionary:
 	var btn_pull := _make_plinth_button(station, Vector3(-0.20, plinth_h, 0.50), "PULL", Color(0.10, 0.74, 0.48))
 	var btn_restore := _make_plinth_button(station, Vector3(0.20, plinth_h, 0.50), "RESTORE", Color(0.90, 0.62, 0.16))
 
+	# Hidden easter-egg button tucked behind Exhibit 07's plinth (facing outer gallery wall)
+	var btn_jelly_egg := _make_plinth_button(station, Vector3(0.0, plinth_h, -0.56), "JELLY?", Color(0.96, 0.22, 0.66))
+	btn_jelly_egg["root"].rotation.y = PI
+
 	var plaque := build_exhibit_plaque(
 		station,
 		Vector3(-1.72, 0.0, 0.78),
@@ -1282,6 +1286,9 @@ static func build_silk_ring_station(parent: Node3D) -> Dictionary:
 		"pull_cap": btn_pull["cap"],
 		"restore_world_pos": xform * Vector3(0.20, plinth_h + 0.07, 0.50),
 		"restore_cap": btn_restore["cap"],
+		"jelly_egg_world_pos": xform * Vector3(0.0, plinth_h + 0.07, -0.56),
+		"jelly_egg_cap": btn_jelly_egg["cap"],
+		"jelly_egg_mat": btn_jelly_egg["mat"],
 		"plaque_telemetry": plaque["telemetry_label"],
 		"plaque_viewport": plaque["viewport"],
 	}

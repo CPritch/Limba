@@ -52,6 +52,16 @@ var _silk: LimbaSilkRingMesh = null
 var _silk_mat: ShaderMaterial = null
 var _silk_plaque_tel: Label = null
 
+# Secret Jelly Mode easter egg (hidden button behind Exhibit 07)
+var _jelly_world_on: bool = false
+var _jelly_world_shock: float = 0.0
+var _jelly_egg_mat: StandardMaterial3D = null
+var _jelly_saved_mats: Dictionary = {}
+var _jelly_active_mats: Array[ShaderMaterial] = []
+var _jelly_saved_heating: bool = false
+var _jelly_saved_breeze: bool = true
+var _jelly_saved_pressure: float = 1.0
+
 # Unified diegetic plinth buttons: {pos, cap, base_y, press_anim, hover_amt, prompt, action}
 var _plinth_buttons: Array[Dictionary] = []
 var _hovered_btn_idx: int = -1
@@ -259,8 +269,10 @@ func _ready() -> void:
 	_silk = s7["silk"]
 	_silk_mat = s7["silk_mat"]
 	_silk_plaque_tel = s7["plaque_telemetry"]
+	_jelly_egg_mat = s7["jelly_egg_mat"]
 	_register_plinth_btn(s7["pull_world_pos"], s7["pull_cap"], 0.086, "Click · Draw Silk Through Gold Ring", _pull_silk)
 	_register_plinth_btn(s7["restore_world_pos"], s7["restore_cap"], 0.086, "Click · Re-Poise Silk Sheet", _reset_silk)
+	_register_plinth_btn(s7["jelly_egg_world_pos"], s7["jelly_egg_cap"], 0.086, "Click · Secret Jelly Mode", _toggle_jelly_world)
 	var x7 := Transform3D(Basis(Vector3.UP, s7["bay_yaw"]), s7["bay_pos"])
 	_stations.append({
 		"name": "07 Silk Through 24k Gold Ring",
@@ -962,6 +974,12 @@ func _process(delta: float) -> void:
 		_towel_clamp_l.rotation.x = -ang
 		_towel_clamp_r.rotation.x =  ang
 
+	# Decay Jelly World wobble shockwave
+	if _jelly_world_on and not _jelly_active_mats.is_empty():
+		_jelly_world_shock = maxf(0.0, _jelly_world_shock - delta * 1.25)
+		for jm in _jelly_active_mats:
+			jm.set_shader_parameter("wobble_shock", _jelly_world_shock)
+
 	# Decay blade slash overlay
 	if not _slash_segments.is_empty():
 		var kept: Array[Dictionary] = []
@@ -1470,6 +1488,118 @@ func _perform_slice_step(cur_ray: Vector3, scr_a: Vector2, scr_b: Vector2) -> vo
 		_slash_segments.append({"a": scr_a, "b": scr_b, "life": 0.24})
 		_slash_canvas.queue_redraw()
 
+func _collect_meshes(node: Node, out: Array[MeshInstance3D]) -> void:
+	if node is MeshInstance3D:
+		out.append(node)
+	for child in node.get_children():
+		_collect_meshes(child, out)
+
+func _toggle_jelly_world() -> void:
+	if not _jelly_world_on:
+		_jelly_world_on = true
+		_jelly_world_shock = 1.0
+		_jelly_saved_mats.clear()
+		_jelly_active_mats.clear()
+
+		var jelly_shader := load("res://shaders/jelly_world.gdshader")
+		var palette: Array[Color] = [
+			Color(0.95, 0.20, 0.54), # Raspberry Jelly
+			Color(0.16, 0.86, 0.44), # Lime Jelly
+			Color(0.98, 0.56, 0.12), # Tangerine Jelly
+			Color(0.20, 0.64, 0.98), # Blue Raspberry Jelly
+			Color(0.68, 0.26, 0.96), # Grape Jelly
+			Color(0.96, 0.82, 0.14), # Lemon Jelly
+		]
+
+		# Keep plinth button caps, grab marker, glass vessel, jelly bunnies, and plaque screens untouched
+		var skip_nodes: Dictionary = {}
+		if _grab_marker != null: skip_nodes[_grab_marker.get_instance_id()] = true
+		if _jelly_pit != null: skip_nodes[_jelly_pit.get_instance_id()] = true
+		for btn in _plinth_buttons:
+			if btn["cap"] != null:
+				skip_nodes[btn["cap"].get_instance_id()] = true
+
+		var sim_ids: Dictionary = {}
+		for node in [_tube_man, _thermal_bar, _saddle, _towel, _silk]:
+			if node != null: sim_ids[node.get_instance_id()] = true
+		for b in _banners:
+			if b != null: sim_ids[b.get_instance_id()] = true
+
+		var all_meshes: Array[MeshInstance3D] = []
+		_collect_meshes(self, all_meshes)
+		var idx := 0
+		for mi in all_meshes:
+			var iid := mi.get_instance_id()
+			if skip_nodes.has(iid):
+				continue
+			if mi.name == "GlassTwinSphereVessel":
+				continue
+			# Preserve SubViewport museum plaque faces so telemetry remains legible
+			if mi.material_override is StandardMaterial3D:
+				var sm := mi.material_override as StandardMaterial3D
+				if sm.albedo_texture != null:
+					continue
+			_jelly_saved_mats[mi] = mi.material_override
+			var jm := ShaderMaterial.new()
+			jm.shader = jelly_shader
+			var col := palette[idx % palette.size()]
+			jm.set_shader_parameter("jelly_color", col)
+			var no_wobble := sim_ids.has(iid) or mi.name == "GalleryFloor"
+			jm.set_shader_parameter("wobble_amp", 0.0 if no_wobble else 0.028)
+			jm.set_shader_parameter("wobble_shock", 1.0)
+			jm.set_shader_parameter("phase_offset", float(idx) * 0.73)
+			mi.material_override = jm
+			_jelly_active_mats.append(jm)
+			idx += 1
+
+		# Soften and bounce live physics exhibits into jelly mode
+		_jelly_saved_heating = _thermal_bar.heating if _thermal_bar != null else false
+		_jelly_saved_breeze = _breeze_enabled
+		_jelly_saved_pressure = _tube_man.pressure_scale if _tube_man != null else 1.0
+
+		if _thermal_bar != null:
+			_thermal_bar.heating = true
+		if _jelly_pit != null:
+			_jelly_pit.pop_bunnies(6.5)
+		if _saddle != null:
+			_saddle.launch_ball(Vector3(0.0, 2.2, 0.0), false)
+		if _tube_man != null:
+			_tube_man.pressure_scale = 0.78
+			_tube_man.apply_world_impulse(_tube_man.to_global(Vector3(0.0, 1.35, 0.0)), Vector3(2.8, 2.2, 1.4), 0.75)
+		_breeze_enabled = true
+		_apply_banner_wind()
+
+		if _jelly_egg_mat != null:
+			_jelly_egg_mat.albedo_color = Color(0.18, 0.94, 0.48)
+			_jelly_egg_mat.emission = Color(0.18, 0.94, 0.48)
+			_jelly_egg_mat.emission_energy_multiplier = 1.4
+
+		_show_contextual_prompt("JELLY MODE ACTIVATED! Everything is jelly! Press again to restore.", 4.0)
+	else:
+		_jelly_world_on = false
+		_jelly_world_shock = 0.0
+		for mi in _jelly_saved_mats.keys():
+			if is_instance_valid(mi):
+				mi.material_override = _jelly_saved_mats[mi]
+		_jelly_saved_mats.clear()
+		_jelly_active_mats.clear()
+
+		if _thermal_bar != null:
+			_thermal_bar.heating = _jelly_saved_heating
+			if not _jelly_saved_heating:
+				_thermal_bar.reset_bar()
+		if _tube_man != null:
+			_tube_man.pressure_scale = _jelly_saved_pressure
+		_breeze_enabled = _jelly_saved_breeze
+		_apply_banner_wind()
+
+		if _jelly_egg_mat != null:
+			_jelly_egg_mat.albedo_color = Color(0.96, 0.22, 0.66)
+			_jelly_egg_mat.emission = Color(0.96, 0.22, 0.66)
+			_jelly_egg_mat.emission_energy_multiplier = 0.75
+
+		_show_contextual_prompt("Jelly Mode off · Gallery restored to normal", 2.5)
+
 func _run_headless_self_test() -> void:
 	# 1. Core LimbaOptimizer API check (edges, tets, memory_m=8, set_pinned)
 	var opt := LimbaOptimizer.new()
@@ -1537,6 +1667,32 @@ func _run_headless_self_test() -> void:
 	assert(tcuts > 5, "Torsion towel slice failed")
 	for s in range(10): _towel.step_simulation(1.0 / 60.0)
 	_towel.reset_towel()
+
+	# Verify Tube Man cannot be dragged into the plinth or blower pedestal
+	var tm_ro := _tube_man.to_global(Vector3(0.0, 1.2, 3.0))
+	var tm_rd := (_tube_man.to_global(Vector3(0.0, 1.2, 0.0)) - tm_ro).normalized()
+	var tm_grab := _tube_man.grab_nearest_vertex(tm_ro, tm_rd, 0.6)
+	assert(tm_grab >= 0, "Tube man grab failed")
+	_tube_man.update_grab_target(_tube_man.to_global(Vector3(0.0, -0.5, 0.0)))
+	for s in range(25):
+		_tube_man.step_simulation(1.0 / 60.0)
+	for vi in range(_tube_man.get_num_vertices()):
+		var lp: Vector3 = _tube_man.to_local(_tube_man.get_vertex_world_position(vi))
+		var r_xz := sqrt(lp.x * lp.x + lp.z * lp.z)
+		if r_xz < 1.18:
+			assert(lp.y >= 0.014, "Tube man vertex penetrated plinth: y=%f r=%f" % [lp.y, r_xz])
+	_tube_man.release_grab()
+	_tube_man.reset_tube_man()
+
+	# Verify secret Jelly Mode easter egg toggles cleanly ON and back OFF
+	var orig_tm_mat := _tube_man.material_override
+	_toggle_jelly_world()
+	assert(_jelly_world_on and _jelly_active_mats.size() > 20, "Jelly Mode did not transform gallery")
+	for s in range(5):
+		_tube_man.step_simulation(1.0 / 60.0)
+		_thermal_bar.step_simulation(1.0 / 60.0)
+	_toggle_jelly_world()
+	assert(not _jelly_world_on and _tube_man.material_override == orig_tm_mat, "Jelly Mode did not restore materials")
 
 	# Verify all 7 exhibits finite
 	for node in [_tube_man, _banners[0], _banners[1], _jelly_pit, _thermal_bar, _saddle, _towel, _silk]:

@@ -864,9 +864,9 @@ void LimbaTubeManMesh::eval_gradient(float dt) {
             gy -= k_floor * pen_f;
         }
 
-        if (py < pedestal_y_ - 0.015f) {
+        if (py < pedestal_y_ - 0.005f && s > 0.03f) {
             const float r_xz = std::sqrt(px * px + pz * pz + 1e-10f);
-            const float ped_pad = pedestal_radius_ + 0.018f;
+            const float ped_pad = 0.245f;
             if (r_xz < ped_pad) {
                 const float sc_p = k_floor * (ped_pad - r_xz) / r_xz;
                 gx -= sc_p * px;
@@ -979,12 +979,65 @@ void LimbaTubeManMesh::step_simulation(float dt_frame) {
                     prev_delta_[3 * i + 1] = 0.0f;
                     prev_delta_[3 * i + 2] = 0.0f;
                 } else {
-                    x_[3 * i + 0] += delta_[3 * i + 0];
-                    x_[3 * i + 1] += delta_[3 * i + 1];
-                    x_[3 * i + 2] += delta_[3 * i + 2];
-                    prev_delta_[3 * i + 0] = delta_[3 * i + 0];
-                    prev_delta_[3 * i + 1] = delta_[3 * i + 1];
-                    prev_delta_[3 * i + 2] = delta_[3 * i + 2];
+                    const float ox = x_[3 * i + 0];
+                    const float oy = x_[3 * i + 1];
+                    const float oz = x_[3 * i + 2];
+
+                    float nx = ox + delta_[3 * i + 0];
+                    float ny = oy + delta_[3 * i + 1];
+                    float nz = oz + delta_[3 * i + 2];
+
+                    // Hard collision projection against central stone plinth (r <= 1.19, y <= floor_y + 0.016)
+                    // and gallery floor (y = -0.125), preventing nylon from ever getting dragged into the plinth.
+                    const float plinth_top_y = floor_y_ + 0.016f;
+                    const float gallery_floor_y = floor_y_ - 0.125f;
+                    const float plinth_rad = 1.19f;
+                    float r_xz = std::sqrt(nx * nx + nz * nz);
+                    if (ny < gallery_floor_y) {
+                        ny = gallery_floor_y;
+                    }
+                    if (ny < plinth_top_y && r_xz < plinth_rad) {
+                        const float d_up = plinth_top_y - ny;
+                        const float d_out = plinth_rad - r_xz;
+                        if (d_up <= d_out || oy >= plinth_top_y - 0.02f) {
+                            ny = plinth_top_y;
+                        } else if (r_xz > 1e-5f) {
+                            const float sc = plinth_rad / r_xz;
+                            nx *= sc;
+                            nz *= sc;
+                            r_xz = plinth_rad;
+                        } else {
+                            nx = plinth_rad;
+                            nz = 0.0f;
+                            r_xz = plinth_rad;
+                        }
+                    }
+
+                    // Hard collision projection against blower pedestal cylinder (r <= 0.245, y <= pedestal_y + 0.004)
+                    const float ped_rad = 0.245f;
+                    const float ped_top_y = pedestal_y_ + 0.004f;
+                    const float s = vert_s_[i];
+                    if (s > 0.03f && ny < ped_top_y && r_xz < ped_rad) {
+                        const float d_up = ped_top_y - ny;
+                        const float d_out = ped_rad - r_xz;
+                        if (s < 0.12f || d_up <= d_out) {
+                            ny = ped_top_y;
+                        } else if (r_xz > 1e-5f) {
+                            const float sc = ped_rad / r_xz;
+                            nx *= sc;
+                            nz *= sc;
+                        } else {
+                            nx = ped_rad;
+                            nz = 0.0f;
+                        }
+                    }
+
+                    x_[3 * i + 0] = nx;
+                    x_[3 * i + 1] = ny;
+                    x_[3 * i + 2] = nz;
+                    prev_delta_[3 * i + 0] = nx - ox;
+                    prev_delta_[3 * i + 1] = ny - oy;
+                    prev_delta_[3 * i + 2] = nz - oz;
                 }
             }
         }
@@ -996,9 +1049,18 @@ void LimbaTubeManMesh::step_simulation(float dt_frame) {
                 v_[3 * i + 1] = 0.0f;
                 v_[3 * i + 2] = 0.0f;
             } else {
-                v_[3 * i + 0] = (x_[3 * i + 0] - x_prev_[3 * i + 0]) * inv_dt;
-                v_[3 * i + 1] = (x_[3 * i + 1] - x_prev_[3 * i + 1]) * inv_dt;
-                v_[3 * i + 2] = (x_[3 * i + 2] - x_prev_[3 * i + 2]) * inv_dt;
+                float vx = (x_[3 * i + 0] - x_prev_[3 * i + 0]) * inv_dt;
+                float vy = (x_[3 * i + 1] - x_prev_[3 * i + 1]) * inv_dt;
+                float vz = (x_[3 * i + 2] - x_prev_[3 * i + 2]) * inv_dt;
+                const float v2 = vx * vx + vy * vy + vz * vz;
+                constexpr float kMaxVel = 18.0f;
+                if (v2 > kMaxVel * kMaxVel) {
+                    const float sc = kMaxVel / std::sqrt(v2);
+                    vx *= sc; vy *= sc; vz *= sc;
+                }
+                v_[3 * i + 0] = vx;
+                v_[3 * i + 1] = vy;
+                v_[3 * i + 2] = vz;
             }
         }
     }
@@ -1072,7 +1134,25 @@ int32_t LimbaTubeManMesh::grab_nearest_vertex(Vector3 ray_origin_world, Vector3 
 void LimbaTubeManMesh::update_grab_target(Vector3 target_world) {
     if (grab_vertex_ < 0) return;
     const Transform3D inv_xform = is_inside_tree() ? get_global_transform().affine_inverse() : Transform3D();
-    grab_target_local_ = inv_xform.xform(target_world);
+    Vector3 tgt = inv_xform.xform(target_world);
+    // Keep grab target cleanly outside the central plinth and blower pedestal
+    const float min_y = floor_y_ + 0.05f;
+    if (tgt.y < min_y) {
+        tgt.y = min_y;
+    }
+    const float r_xz = std::sqrt(static_cast<float>(tgt.x * tgt.x + tgt.z * tgt.z));
+    constexpr float ped_clear_r = 0.27f;
+    const float ped_clear_y = pedestal_y_ + 0.04f;
+    if (tgt.y < ped_clear_y && r_xz < ped_clear_r) {
+        if (r_xz > 0.04f) {
+            const float sc = ped_clear_r / r_xz;
+            tgt.x *= sc;
+            tgt.z *= sc;
+        } else {
+            tgt.y = ped_clear_y;
+        }
+    }
+    grab_target_local_ = tgt;
 }
 
 void LimbaTubeManMesh::release_grab() {
