@@ -26,6 +26,21 @@ namespace {
 
 constexpr int32_t kOmpThreshold = 1024;
 
+inline int compute_omp_threads(int32_t n) noexcept {
+#ifdef LIMBA_USE_OPENMP
+    if (n < kOmpThreshold) return 1;
+    const int max_t = omp_get_max_threads();
+    if (max_t <= 1) return 1;
+    /* Cap small/medium meshes to 4 threads to avoid cross-CCX barrier overhead;
+     * scale smoothly up to full core count on large meshes (32K+ vertices). */
+    const int desired = (n < 32768) ? 4 : std::max(4, static_cast<int>(n / 8192));
+    return std::min(max_t, desired);
+#else
+    (void)n;
+    return 1;
+#endif
+}
+
 inline float clampf(float x, float lo, float hi) noexcept {
     return x < lo ? lo : (x > hi ? hi : x);
 }
@@ -55,6 +70,7 @@ inline LimbaConfig sanitize_config(const LimbaConfig* in_cfg) noexcept {
 
 struct LimbaContext {
     int32_t     n = 0;
+    int         n_threads = 1;
     LimbaConfig cfg{};
 
     /* Clean off-diagonal CSR adjacency (no self-loops, deduplicated). */
@@ -105,6 +121,7 @@ struct LimbaContext {
     /* Apply strictly SPD H_0 = D_h^{-1/2} (I + w * A_sym) D_h^{-1/2} to v_in -> v_out. */
     void apply_H0(const float* v_in, float* v_out) noexcept {
         const int32_t N = n;
+        const int nt = n_threads;
         const float w = cfg.neumann_w;
         const float* ish = inv_sqrt_h.data();
         const float* isd = inv_sqrt_off_deg.data();
@@ -112,7 +129,7 @@ struct LimbaContext {
         float* wt = whiten_tmp.data();
 
         if (w == 0.0f) {
-            #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+            #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
             for (int32_t i = 0; i < N; ++i) {
                 if (pin[i]) {
                     v_out[3 * i + 0] = 0.0f;
@@ -129,7 +146,7 @@ struct LimbaContext {
         }
 
         /* Stage A: whiten & degree-scale: wt[i] = v_in[i] * inv_sqrt_h[i] * inv_sqrt_off_deg[i] */
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < N; ++i) {
             const float s = pin[i] ? 0.0f : (ish[i] * isd[i]);
             wt[3 * i + 0] = v_in[3 * i + 0] * s;
@@ -140,7 +157,7 @@ struct LimbaContext {
         /* Stage B: 1-hop off-diagonal gather + unwhiten */
         const int32_t* rp = row_ptr.data();
         const int32_t* nb = neighbors.data();
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < N; ++i) {
             if (pin[i]) {
                 v_out[3 * i + 0] = 0.0f;
@@ -170,8 +187,9 @@ struct LimbaContext {
 
     double dot3N(const float* a, const float* b) const noexcept {
         const int32_t M = 3 * n;
+        const int nt = n_threads;
         double sum = 0.0;
-        #pragma omp parallel for reduction(+:sum) schedule(static) if(n >= kOmpThreshold)
+        #pragma omp parallel for reduction(+:sum) schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < M; ++i) {
             sum += static_cast<double>(a[i]) * static_cast<double>(b[i]);
         }
@@ -180,6 +198,7 @@ struct LimbaContext {
 
     void update_curvature() noexcept {
         const int32_t N = n;
+        const int nt = n_threads;
         const float* u = u_masked.data();
         const float* y = y_cur.data();
         const uint8_t* pin = pinned.data();
@@ -187,7 +206,7 @@ struct LimbaContext {
         float* y2 = y2_tmp.data();
         float* den2 = denom2_tmp.data();
 
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < N; ++i) {
             if (pin[i]) {
                 u2[i] = 0.0f;
@@ -207,7 +226,7 @@ struct LimbaContext {
 
         double sum_den2 = 0.0;
         double sum_y2 = 0.0;
-        #pragma omp parallel for reduction(+:sum_den2, sum_y2) schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for reduction(+:sum_den2, sum_y2) schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < N; ++i) {
             float d2 = u2[i];
             if (cs > 0.0f) {
@@ -249,7 +268,7 @@ struct LimbaContext {
         float* ish = inv_sqrt_h.data();
 
         if (!has_h) {
-            #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+            #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
             for (int32_t i = 0; i < N; ++i) {
                 const bool valid = (den2[i] > u_floor) && (y2[i] > 1e-28f);
                 float hi = h_glob;
@@ -262,7 +281,7 @@ struct LimbaContext {
             }
             has_h = true;
         } else {
-            #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+            #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
             for (int32_t i = 0; i < N; ++i) {
                 float hi = h_ptr[i];
                 if (den2[i] > u_floor && y2[i] > 1e-28f) {
@@ -339,6 +358,7 @@ LimbaContext* limba_create_from_csr(
     try {
         auto ctx = std::make_unique<LimbaContext>();
         ctx->n = num_vertices;
+        ctx->n_threads = compute_omp_threads(num_vertices);
         ctx->cfg = sanitize_config(cfg);
 
         /* Symmetrize, strip self-loops, and deduplicate off-diagonal adjacency so H_0 is always SPD. */
@@ -553,6 +573,7 @@ void limba_iterate(
 ) {
     if (!ctx || !grad_xyz || !out_delta_xyz) return;
     const int32_t N = ctx->n;
+    const int nt = ctx->n_threads;
     const int32_t M3 = 3 * N;
     const uint8_t* pin = ctx->pinned.data();
     float* g = ctx->g_masked.data();
@@ -560,7 +581,7 @@ void limba_iterate(
     /* Mask pinned gradients and compute ||g|| and max_i ||g_i||_2 (OpenMP 2.0 / MSVC compatible). */
     double g_norm2 = 0.0;
     float  g_vec_max2 = 0.0f;
-    #pragma omp parallel reduction(+:g_norm2) if(N >= kOmpThreshold)
+    #pragma omp parallel reduction(+:g_norm2) num_threads(nt) if(nt > 1)
     {
         float local_max2 = 0.0f;
         #pragma omp for schedule(static)
@@ -604,7 +625,7 @@ void limba_iterate(
         if (ctx->cfg.max_step > 0.0f && std::fabs(scale) * g_vec_max > ctx->cfg.max_step) {
             scale = -ctx->cfg.max_step / (g_vec_max + 1e-12f);
         }
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < M3; ++i) {
             out_delta_xyz[i] = scale * g[i];
         }
@@ -625,7 +646,7 @@ void limba_iterate(
         double u_norm2 = 0.0;
         double y_norm2 = 0.0;
         double sy = 0.0;
-        #pragma omp parallel for reduction(+:u_norm2, y_norm2, sy) schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for reduction(+:u_norm2, y_norm2, sy) schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < N; ++i) {
             if (pin[i]) {
                 u[3 * i + 0] = u[3 * i + 1] = u[3 * i + 2] = 0.0f;
@@ -711,7 +732,7 @@ void limba_iterate(
     for (int32_t j = 0; j < K; ++j) {
         const float aj = static_cast<float>(a[j]);
         const float* yj = ctx->y_slot(ctx->slot_order[j]);
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t idx = 0; idx < M3; ++idx) {
             q[idx] -= aj * yj[idx];
         }
@@ -760,21 +781,21 @@ void limba_iterate(
         /* Non-descent safeguard: fall back to damped -H_0 g and clear history. */
         const float def_g = -0.7f / (1.0f + ctx->cfg.neumann_w);
         ctx->apply_H0(g, r0);
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t idx = 0; idx < M3; ++idx) {
             out_delta_xyz[idx] = def_g * r0[idx];
         }
         ctx->hist_len = 0;
     } else {
         const float neg_gamma = static_cast<float>(-gamma);
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t idx = 0; idx < M3; ++idx) {
             out_delta_xyz[idx] = neg_gamma * r0[idx];
         }
         for (int32_t j = 0; j < K; ++j) {
             const float neg_cj = static_cast<float>(-c[j]);
             const float* sj = ctx->s_slot(ctx->slot_order[j]);
-            #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+            #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
             for (int32_t idx = 0; idx < M3; ++idx) {
                 out_delta_xyz[idx] += neg_cj * sj[idx];
             }
@@ -785,7 +806,7 @@ void limba_iterate(
     if (ctx->cfg.max_step > 0.0f) {
         const float max_s = ctx->cfg.max_step;
         const float max_s2 = max_s * max_s;
-        #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+        #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
         for (int32_t i = 0; i < N; ++i) {
             const float ux = out_delta_xyz[3 * i + 0];
             const float uy = out_delta_xyz[3 * i + 1];
@@ -800,7 +821,7 @@ void limba_iterate(
         }
     }
 
-    #pragma omp parallel for schedule(static) if(N >= kOmpThreshold)
+    #pragma omp parallel for schedule(static) num_threads(nt) if(nt > 1)
     for (int32_t i = 0; i < N; ++i) {
         if (pin[i]) {
             out_delta_xyz[3 * i + 0] = 0.0f;
