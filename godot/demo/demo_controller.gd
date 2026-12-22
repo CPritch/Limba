@@ -124,7 +124,8 @@ var _gp_rt_down: bool = false
 var _gp_lt_down: bool = false
 var _gp_sprint: bool = false
 
-# Mobile / Touchscreen UI state
+# Mobile Touch & Web Optimization state
+var _is_web: bool = false
 var _touch_ui_active: bool = false
 var _touch_slice_mode: bool = false
 var _touch_orbiting: bool = false
@@ -157,11 +158,19 @@ func _ready() -> void:
 			_capture_dir = arg.substr("--capture-shot=".length())
 		elif arg == "--bench-gpu":
 			_bench_gpu = true
-	_touch_ui_active = DisplayServer.is_touchscreen_available()
+	_is_web = OS.has_feature("web")
+	_touch_ui_active = DisplayServer.is_touchscreen_available() or OS.has_feature("web_android") or OS.has_feature("web_ios")
 	if _bench_gpu and DisplayServer.get_name() != "headless":
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 
 	ShowroomBuilder.build_gallery_architecture(self)
+	if RenderingServer.get_current_rendering_method() == "gl_compatibility":
+		var we := get_node_or_null("WorldEnvironment") as WorldEnvironment
+		if we != null and we.environment != null:
+			we.environment.tonemap_exposure = 0.72
+		var sun := get_node_or_null("SunKeyLight") as DirectionalLight3D
+		if sun != null:
+			sun.light_energy = 0.74
 
 	# --- 01: Central Inflatable Tube Man ---
 	var s1 := ShowroomBuilder.build_tube_man_station(self)
@@ -989,9 +998,9 @@ func _process(delta: float) -> void:
 		_slash_segments = kept
 		_slash_canvas.queue_redraw()
 
-	# Update live museum plaques & whisper stats (5 Hz)
+	# Update live museum plaques & whisper stats (5 Hz desktop, 2 Hz on Web to keep WebGL2 fast)
 	_hud_timer += delta
-	if _hud_timer >= 0.20:
+	if _hud_timer >= (0.50 if _is_web else 0.20):
 		_hud_timer = 0.0
 		_update_live_plaques()
 
@@ -1053,7 +1062,7 @@ func _update_live_plaques() -> void:
 		if vp == null: continue
 		var idx: int = pv["idx"]
 		var to_p: Vector3 = pv["pos"] - cam_pos
-		var visible_p := (idx == _active_station and not _fp_mode) or (to_p.length() < 9.5 and to_p.normalized().dot(cam_fwd) > 0.20)
+		var visible_p := (idx == _active_station and not _fp_mode) or (not _is_web and to_p.length() < 9.5 and to_p.normalized().dot(cam_fwd) > 0.20)
 		if visible_p:
 			vp.render_target_update_mode = SubViewport.UPDATE_ONCE
 
@@ -1110,8 +1119,12 @@ func _physics_process(delta: float) -> void:
 				if n == _grabbed_node:
 					has_grab = true
 					break
-		var run_full: bool = is_active or in_view or has_grab or (idx == sliced_idx)
-		var should_step: bool = run_full or ((_sim_tick + idx) % 4 == 0)
+		var should_step := false
+		if _is_web:
+			should_step = (_sim_tick <= 12) or is_active or (_fp_mode and in_view) or has_grab or (idx == sliced_idx)
+		else:
+			var run_full: bool = is_active or in_view or has_grab or (idx == sliced_idx)
+			should_step = run_full or ((_sim_tick + idx) % 4 == 0)
 		if should_step:
 			for n in g["nodes"]:
 				if n != null:

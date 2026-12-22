@@ -1,0 +1,100 @@
+name: Deploy Web Showroom (GitHub Pages)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build & Export Godot 4.8 Web Showroom
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Emscripten (6.0.12)
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: "6.0.12"
+
+      - name: Cache godot-cpp Web build
+        uses: actions/cache@v4
+        with:
+          path: |
+            godot/godot-cpp
+            godot/build_web
+          key: godot-cpp-4.5-web-6.0.12-${{ hashFiles('godot/CMakeLists.txt') }}
+
+      - name: Clone godot-cpp (4.5)
+        run: |
+          if [ ! -f godot/godot-cpp/CMakeLists.txt ]; then
+            git clone --branch 4.5 --depth 1 https://github.com/godotengine/godot-cpp.git godot/godot-cpp
+          fi
+
+      - name: Build single-threaded WASM GDExtension (template_release)
+        run: |
+          emcmake cmake -S godot -B godot/build_web -DCMAKE_BUILD_TYPE=Release
+          cmake --build godot/build_web --parallel 4
+          ls -lh godot/demo/bin/liblimba_godot.wasm
+
+      - name: Cache Godot 4.8-stable & Web export templates
+        id: godot-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/godot
+            ~/.local/share/godot/export_templates/4.8.stable
+          key: godot-4.8-stable-web-templates-v1
+
+      - name: Install Godot 4.8-stable & Web export templates
+        if: steps.godot-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/bin ~/.local/share/godot/export_templates/4.8.stable /tmp/godot_dl
+          curl -fSL -o /tmp/godot_dl/godot.zip \
+            https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable_linux.x86_64.zip
+          unzip -q /tmp/godot_dl/godot.zip -d /tmp/godot_dl
+          mv /tmp/godot_dl/Godot_v4.8-stable_linux.x86_64 ~/.local/bin/godot
+          chmod +x ~/.local/bin/godot
+
+          curl -fSL -o /tmp/godot_dl/templates.tpz \
+            https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable_export_templates.tpz
+          unzip -q /tmp/godot_dl/templates.tpz "templates/web_*" -d /tmp/godot_dl
+          mv /tmp/godot_dl/templates/web_* ~/.local/share/godot/export_templates/4.8.stable/
+          rm -rf /tmp/godot_dl
+
+      - name: Export Godot Web Showroom
+        run: |
+          mkdir -p godot/demo/build/web
+          ~/.local/bin/godot --headless --path godot/demo --export-release "Web" build/web/index.html
+          ls -lh godot/demo/build/web/
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: godot/demo/build/web
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

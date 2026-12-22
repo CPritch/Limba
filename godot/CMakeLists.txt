@@ -15,6 +15,14 @@ if(NOT EXISTS "${GODOT_CPP_DIR}/CMakeLists.txt")
     )
 endif()
 
+if(EMSCRIPTEN)
+    # Match Godot 4.8 single-threaded Web export template (web_dlink_nothreads_release) + 128-bit WASM SIMD
+    set(LIMBA_ENABLE_OPENMP OFF CACHE BOOL "" FORCE)
+    set(LIMBA_ENABLE_NATIVE_SIMD OFF CACHE BOOL "" FORCE)
+    set(GODOTCPP_THREADS OFF CACHE BOOL "" FORCE)
+    set(GODOTCPP_TARGET "template_release" CACHE STRING "" FORCE)
+endif()
+
 # Include godot-cpp first so MSVC runtime library settings match across targets
 add_subdirectory("${GODOT_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/godot-cpp")
 
@@ -22,6 +30,9 @@ add_subdirectory("${GODOT_CPP_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/godot-cpp")
 set(LIMBA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LIMBA_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/.." "${CMAKE_CURRENT_BINARY_DIR}/limba_core")
+if(EMSCRIPTEN)
+    target_compile_options(limba PRIVATE -msimd128 -sSIDE_MODULE=1 -sSUPPORT_LONGJMP=wasm)
+endif()
 
 add_library(limba_godot SHARED
     src/register_types.cpp
@@ -38,9 +49,12 @@ add_library(limba_godot SHARED
 
 target_include_directories(limba_godot PRIVATE src)
 target_link_libraries(limba_godot PRIVATE limba::limba godot::cpp)
+if(EMSCRIPTEN)
+    target_compile_options(limba_godot PRIVATE -msimd128)
+endif()
 
 # Match Godot's expected library naming under demo/bin/
-# Linux: liblimba_godot.so, macOS: liblimba_godot.dylib, Windows: limba_godot.dll
+# Linux: liblimba_godot.so, macOS: liblimba_godot.dylib, Windows: limba_godot.dll, Web: liblimba_godot.wasm
 set(DEMO_BIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/demo/bin")
 set_target_properties(limba_godot PROPERTIES
     OUTPUT_NAME "limba_godot"
@@ -51,7 +65,9 @@ set_target_properties(limba_godot PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY_RELEASE "${DEMO_BIN_DIR}"
     RUNTIME_OUTPUT_DIRECTORY_DEBUG "${DEMO_BIN_DIR}"
 )
-if(WIN32)
+if(EMSCRIPTEN)
+    set_target_properties(limba_godot PROPERTIES PREFIX "lib" SUFFIX ".wasm")
+elseif(WIN32)
     set_target_properties(limba_godot PROPERTIES PREFIX "")
 else()
     set_target_properties(limba_godot PROPERTIES PREFIX "lib")

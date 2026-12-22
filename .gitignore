@@ -20,8 +20,10 @@ dist/
 .godot/
 godot/godot-cpp/
 godot/build/
+godot/build_web/
 godot/demo/.godot/
 godot/demo/bin/
+godot/demo/build/
 benchmarks/results/*.npz
 benchmarks/results/*.mp4
 .DS_Store
