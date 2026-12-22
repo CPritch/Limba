@@ -78,14 +78,21 @@ NeDO requires NVIDIA Warp/CUDA, so this comparison is RTX 5060 only (Limba runs 
 
 ## Quick Start
 
-### C++17 / C99 (Zero Dependencies)
+Prebuilt archives are published on the [Releases](https://github.com/CPritch/Limba/releases) page (C/C++ SDKs for Linux/Windows/macOS, Python wheel, and a ready-to-run Godot 4 showroom).
+
+### Godot 4 Interactive Showroom
+
+Download `limba-godot-showroom-<version>.zip` from [Releases](https://github.com/CPritch/Limba/releases) (prebuilt binaries for Linux, Windows, and macOS are bundled in `bin/`), unzip, and open `project.godot` in Godot 4.5+ (verified on Godot 4.8-stable), or run:
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
-./build/bench_cpu_standalone
+godot --path /path/to/limba-godot-showroom
 ```
+
+Use `1`-`7` to jump between the 7 live exhibits, `Tab` for gallery walk mode, **Left-Drag** to grab/sculpt, and **Right-Drag** to slice or slap. See [`godot/README.md`](godot/README.md) for full controls and the `LimbaOptimizer` GDScript API.
+
+### C99 / C++17 (Zero Dependencies)
+
+Download `limba-<version>-<platform>` from [Releases](https://github.com/CPritch/Limba/releases) for headers, a prebuilt static library, and `find_package(limba)` CMake configs, or drop [`include/limba/`](include/limba/) and [`src/limba_cpu.cpp`](src/limba_cpu.cpp) directly into your project:
 
 ```cpp
 #include <limba/limba.hpp>
@@ -104,10 +111,16 @@ for (int it = 0; it < 15; ++it) {
 }
 ```
 
-### Python / Fused Triton (GPU)
+### Python (PyTorch / Fused Triton)
+
+Install the wheel from [Releases](https://github.com/CPritch/Limba/releases) (or directly from git):
+
+```bash
+pip install "git+https://github.com/CPritch/Limba.git"
+```
 
 ```python
-from backends.triton import LimbaConfig, LimbaTriton
+from limba import LimbaConfig, LimbaTriton
 
 opt = LimbaTriton.from_edges(num_verts, edges, pinned_mask=pinned, config=LimbaConfig(), device="cuda")
 
@@ -119,31 +132,38 @@ for _ in range(15):
     prev_delta = apply_and_clamp(x, delta)  # optional CCD or contact truncation
 ```
 
-### Native CUDA (Zero PyTorch)
+### Compute Shaders & Native CUDA
 
+- **GLSL 450 / HLSL SM 6.0 / WGSL:** included in the SDK release archive and [`backends/shaders/`](backends/shaders/). See [`backends/shaders/README.md`](backends/shaders/README.md) for the 8-binding buffer layout.
+- **Native CUDA (zero PyTorch):** included in the SDK release archive and [`backends/cuda/`](backends/cuda/).
+
+<details>
+<summary><strong>Building from source</strong></summary>
+
+#### C++17 / C99 Core & Tests
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+./build/bench_cpu_standalone
+```
+
+#### Native CUDA Backend
 ```bash
 cmake -S . -B build_cuda -DCMAKE_BUILD_TYPE=Release -DLIMBA_BUILD_CUDA=ON
 cmake --build build_cuda -j
 ./build_cuda/test_limba_cuda
 ```
 
-### Godot 4 GDExtension
-
-Compatible with Godot 4.5, 4.6, and 4.7+:
-
+#### Godot 4 GDExtension
 ```bash
 git clone --branch 4.5 --depth 1 https://github.com/godotengine/godot-cpp.git godot/godot-cpp
 cmake -S godot -B godot/build -DCMAKE_BUILD_TYPE=Release
 cmake --build godot/build -j
-```
-
-Open [`godot/demo/project.godot`](godot/demo/project.godot) in Godot and press Play, or run:
-
-```bash
 godot --path godot/demo
 ```
 
-Controls in the interactive playpen: **Left-Drag** grabs any cloth vertex or the metallic collider sphere, **Right-Click** fires a 3D force blast, **Middle-Drag / Scroll** orbits and zooms, `Space` toggles Limba vs. Gradient Descent, `W` toggles wind, `H` toggles 500:1 mixed materials vs. 1:1 uniform, and `R` resets. See [`godot/README.md`](godot/README.md) for the `LimbaOptimizer` GDScript API.
+</details>
 
 ---
 
