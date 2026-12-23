@@ -23,9 +23,12 @@ Measures pure optimiser throughput from 1,024 to 501,264 vertices across **Vulka
 python benchmarks/bench_gpu_scaling.py --backend all --all-adapters
 ```
 
-## Tier 2: Full Physics & GPU Comparison vs. NeDO (`bench_nedo_compare.py` & `bench_beam_stiffness_sweep.py`)
+## Tier 2: Full Physics & GPU Comparison vs. NeDO (`bench_nedo_compare.py`, `bench_nedo_position_error.py`, & `bench_beam_stiffness_sweep.py`)
 
-Optional GPU comparison against [NeDO (Zhou et al., 2026)](https://github.com/zhojyu/nedo) at commit `7fdfb8c` (`checkpoints/2026-12-08.pt`) on NVIDIA Warp finite-element and cloth-collision scenes (100:1 stiffness and mass beams, plus the full 1,800-step 5-layer 13,005-vertex cloth drape with Displacement-Aware Truncation), plus the 100:1 / 300:1 / 1000:1 volumetric beam stiffness-ratio sweep. Both solvers run in native CUDA Graph mode in `bench_nedo_compare.py`.
+Optional GPU comparison against [NeDO (Zhou et al., 2026)](https://github.com/zhojyu/nedo) at commit `7fdfb8c` (`checkpoints/2026-12-08.pt`) on NVIDIA Warp finite-element, cloth-collision, and garment scenes:
+- `bench_nedo_compare.py`: native CUDA-Graph wall timing, active-`m = 6` optimiser microbenchmark, and gradient residuals on the 100:1 stiffness/mass beams and 1,800-step 5-layer cloth scene.
+- `bench_nedo_position_error.py`: median frame-wise RMS vertex position error (mm) against 100-iteration converged references at equal compute time and on NeDO's layered garment scenes (`two-layers`, `rumba`, `jump`, `ballet`).
+- `bench_beam_stiffness_sweep.py`: 100:1 / 300:1 / 1000:1 volumetric beam stiffness-ratio sweep (NeDO 15/30 vs. Limba 15/30).
 
 Because Limba is an independent repository, NeDO's source code, weights, and third-party meshes are **not** vendored. Clone NeDO at commit `7fdfb8c` alongside this repository and run:
 
@@ -33,6 +36,8 @@ Because Limba is an independent repository, NeDO's source code, weights, and thi
 git clone https://github.com/zhojyu/nedo.git ../nedo
 git -C ../nedo checkout 7fdfb8c
 python benchmarks/bench_nedo_compare.py --nedo-dir ../nedo
+python benchmarks/bench_nedo_position_error.py --nedo-dir ../nedo --scenes beam-stiffness-ratio sphere --runs nedo:15 limba:12 limba:15 limba:19 --both-refs
+python benchmarks/bench_nedo_position_error.py --nedo-dir ../nedo --scenes two-layers rumba jump ballet --runs nedo:5 limba:5 limba:7 --repeats 3
 python benchmarks/bench_beam_stiffness_sweep.py --nedo-dir ../nedo
 ```
 
