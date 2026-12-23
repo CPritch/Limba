@@ -27,7 +27,7 @@ The individual building blocks in Limba draw on a well-established line of GPU p
 - **Vector-free / scalar-loop compact L-BFGS on GPUs:** Richard H. Byrd, Jorge Nocedal, and Robert B. Schnabel, *"Representations of Quasi-Newton Matrices and Their Use in Limited Memory Methods"*, Mathematical Programming (1994); Weizhu Chen, Zhenghao Wang, and Jingren Zhou, *"Large-scale L-BFGS using MapReduce"*, NeurIPS (2014).
 - **Constraint- and vertex-level local solvers (XPBD and VBD):** Miles Macklin, Matthias Müller, and Nuttapong Chentanez, *"XPBD: Position-Based Simulation of Compliant Constrained Dynamics"*, MIG (2016); Anka He Chen, Ziheng Liu, Yin Yang, and Cem Yuksel, *"Vertex Block Descent"*, ACM Transactions on Graphics (SIGGRAPH 2024).
 
-Where XPBD solves individual constraints from constraint gradients (deliberately dropping Hessians, with graph colouring for parallel Gauss-Seidel) and Vertex Block Descent (VBD) assembles per-vertex 3×3 Hessians with graph colouring (and both excel on very stiff or extreme-contrast thin cloth), Limba stays strictly **gradient-only** across the whole mesh with zero Hessian assembly and zero graph colouring. In NeDO's paper, classical L-BFGS trailed far behind at equal wall time; the practical finding here is that pairing per-vertex strain-inclusive curvature tracking, a symmetric 1-hop Neumann preconditioner, and scalar-loop L-BFGS lets a ~250-line analytical optimiser keep pace with NeDO's 113K GNN on the tested Warp scenes without neural weights.
+Where XPBD solves individual constraints from constraint gradients (deliberately dropping Hessians, with graph colouring for parallel Gauss-Seidel) and Vertex Block Descent (VBD) assembles per-vertex 3×3 Hessians with graph colouring (and both excel on very stiff or extreme-contrast thin cloth), Limba stays strictly **gradient-only** across the whole mesh with zero Hessian assembly and zero graph colouring. In NeDO's paper, classical L-BFGS trailed far behind at equal wall time; on the beam and draped-cloth scenes Limba was tuned on, pairing per-vertex strain-inclusive curvature tracking, a symmetric 1-hop Neumann preconditioner, and scalar-loop L-BFGS matches or beats NeDO's 113K GNN for similar compute time without neural weights. On layered clothing at low iteration counts (~5 iterations/step), NeDO is clearly better.
 
 ---
 
@@ -37,7 +37,7 @@ At the start of each simulation timestep, `begin_step()` clears the L-BFGS curva
 
 Given the current energy gradient $g \in \mathbb{R}^{N \times 3}$ and the actual displacement $u \in \mathbb{R}^{N \times 3}$ applied on the previous iteration (after any CCD or Displacement-Aware Truncation clamping), each iteration runs four steps:
 
-1. **Strain-Inclusive Online Curvature Estimate** (avoids stiffness spikes when $u_i \approx 0$ at a colliding vertex while neighbours still deform):
+1. **Strain-Inclusive Online Curvature Estimate** (reduces stiffness spikes when $u_i \approx 0$ at a colliding vertex while neighbours still deform):
    $$\Delta_{\text{eff}}^2(i) = \|u_i\|_2^2 + c \cdot \frac{1}{|\mathcal{N}(i)|+1} \sum_{j \in \mathcal{N}(i) \cup \{i\}} \|u_i - u_j\|_2^2, \qquad h_i^{\text{obs}} = \frac{\|y_i\|_2}{\Delta_{\text{eff}}(i)}$$
    Updated in log-space with asymmetric EMA rates ($\eta_\uparrow = 0.55$, $\eta_\downarrow = 0.35$, spike snap $4\times$, $c = 1.0$).
 
@@ -53,7 +53,7 @@ Given the current energy gradient $g \in \mathbb{R}^{N \times 3}$ and the actual
 
 **Units & Multi-Substep Preset:**
 - **World units:** Default `max_step = 0.05` and `initial_scale = 1e-4` assume **metres** (matching Godot, Unity, and Warp). For centimetre engines such as Unreal Engine, scale both by `100` (`max_step = 5.0`, `initial_scale = 1e-2`).
-- **Multi-substep preset (`limba_substep_config(dt_sub)` / `LimbaConfig.for_substep(dt_sub)`):** For rapid multi-substep cloth/contact loops (e.g. `3×5` or `5×3`), Limba provides a preset (`memory_m=2`, `eta_down=0.02`, `max_step=min(0.05, 3 * dt_sub)`) that prevents stale curvature decay between substeps without adding velocity damping.
+- **Multi-substep preset (`limba_substep_config(dt_sub)` / `LimbaConfig.for_substep(dt_sub)`):** For rapid multi-substep cloth/contact loops (e.g. `3×5` or `5×3`), Limba provides a preset (`memory_m=2`, `eta_down=0.02`, `max_step=min(0.05, 3 * dt_sub)`) that prevents stale curvature decay between substeps without adding velocity damping. This does not prevent chatter between cloth layers.
 - **Stiffness contrast regime:** On volumetric soft bodies, Limba holds tight accuracy at `100:1` in 15 iterations and remains usable toward `1000:1` with 30+ iterations (see Section 5). On thin cloth with extreme in-plane vs. bending anisotropy, gradient-only updates hit a practical ceiling around `~30:1` (`1%` to `3%` stretch at 15 to 30 passes), degrading under load toward `1000:1` where small-step XPBD or VBD holds tighter inextensibility.
 
 ---
@@ -94,7 +94,35 @@ Physical error is measured at frame 60 against a 200-iteration/frame converged r
 
 ## 5. Tier-2 Full Physics Comparison vs. NeDO (RTX 5060)
 
-Reproducible via [`benchmarks/bench_nedo_compare.py`](benchmarks/bench_nedo_compare.py) against a separate clone of `zhojyu/nedo` at commit `7fdfb8c` (`checkpoints/2026-12-08.pt`) running NVIDIA Warp scenes (NeDO is CUDA-only, so this comparison is RTX 5060 only). Both solvers run in native CUDA Graph mode; optimiser-only latency is timed inside a CUDA Graph over real captured warm scene inputs (with verified active `m = 6` history for Limba).
+All comparisons below run against a separate clone of `zhojyu/nedo` at commit `7fdfb8c` (`checkpoints/2026-12-08.pt`) on the RTX 5060 (NeDO is CUDA-only). Note that the beam and five-layer cloth scenes below were also used to choose Limba's default settings, so treat them as a best case.
+
+### Position Error at Equal Compute Time & Layered Garments
+
+Reproducible via [`benchmarks/bench_nedo_position_error.py`](benchmarks/bench_nedo_position_error.py). Values are the **median over saved frames of the per-frame RMS vertex distance (mm)** against a 100-iteration converged reference (3 repeats shown as min-max where runs vary):
+
+#### Tuned Scenes (Beams & Five-Layer Cloth)
+
+| Scene | NeDO, 15 it | Limba, same time | Limba, 15 it |
+|---|---:|---:|---:|
+| **100:1 stiffness beam** | `41 mm` | `15 mm` (`12 it`) | `0.7 mm` (25% slower) |
+| **Five-layer cloth** (13K verts) | `79-92 mm` | `57-66 mm` (`19 it`) | `77-102 mm` (about 15% faster) |
+
+The five-layer cloth is chaotic (two 100-iteration converged references differ by `46 mm`), so treat it as a tie. On the 100:1 mass beam, both solvers are accurate to within `0.03 mm`.
+
+#### Layered Clothing at Low Iteration Counts (5 iters/step, 3 runs each)
+
+At 5 iterations per step on NeDO's downloadable garment scenes, NeDO is clearly better. Single vertices under cloth-on-cloth contact can jump up to Limba's `50 mm` step cap, setting off layer chatter that causes garments to lose grip (on `two-layers`, the jacket slides off in all three runs; Limba's substep preset also loses the jacket). Allowing 15 to 20 iterations avoids this failure.
+
+| Garment Scene | NeDO, 5 it | Limba v0.1.0, 5 it | Limba v0.1.0, 7 it |
+|---|---:|---:|---:|
+| **two-layers** | **`28-32 mm`** | `374-401 mm` | `335 mm` |
+| **rumba** | **`27-28 mm`** | `56-57 mm` | `45 mm` |
+| **jump** | **`24-25 mm`** | `39-41 mm` | `28 mm` |
+| **ballet** *(chaotic; refs differ by 40 mm)* | **`84-95 mm`** | `154-165 mm` | `119 mm` |
+
+### Gradient Residuals & CUDA-Graph Wall Timing
+
+Reproducible via [`benchmarks/bench_nedo_compare.py`](benchmarks/bench_nedo_compare.py). Both solvers run in native CUDA Graph mode; optimiser-only latency is timed inside a CUDA Graph over real captured warm scene inputs (with verified active `m = 6` history for Limba). Note that the residual medians below cover every step of the rollout, including steps where the mesh is mostly at rest, so prefer the position-error tables above for physical accuracy.
 
 | Scene | Solver | Iters | Median `\|\|g\|\|` | Mean `\|\|g\|\|` | Max Edge | Wall Speed (CUDA Graph) | Optimiser (CUDA Graph) |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -158,3 +186,5 @@ Measured optimiser-only cost at **15 iterations/frame** with full active `m = 6`
 | PyTorch Reference vs. GLSL / HLSL / WGSL (`test_shaders_gpu.py`, `m=6` & `m=8`) | `1.48e-06` relative L2 |
 | Triton CUDA Graph Replay vs. Eager (`test_triton_parity.py`) | `0.00e+00` (`exact`) |
 | Active-History Multi-Run Bit-Exact Determinism (CUDA 100K ×20, Triton 100K ×10, GLSL/HLSL/WGSL 32×32 ×5; `hist_len=6`) | `0` divergences (`max_diff == 0.0`) |
+
+*(Note on the non-descent safeguard fallback: the parity tests above exercise the normal L-BFGS path and do not reach the rare uphill-step fallback. When that safeguard fires, the CPU and PyTorch backends fall back to `-0.7/(1+w) H_0 g` (1-hop smoothed), whereas CUDA, Triton, and the compute shaders fall back to diagonal `-0.7/(1+w) D_h^{-1} g` to avoid an extra kernel pass.)*
